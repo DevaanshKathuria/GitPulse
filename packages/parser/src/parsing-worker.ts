@@ -1,12 +1,12 @@
 import { prisma } from "@gitpulse/db";
 import {
+  type FileParsingJob,
   getEmbeddingGenerationQueue,
   QUEUES,
-  WorkerBase,
-  type FileParsingJob
+  WorkerBase
 } from "@gitpulse/queue";
-import { type Job } from "bullmq";
-import { detectLanguage } from "./language-detector.js";
+import { CacheKeys, cache, detectAstLanguage, errorMessage } from "@gitpulse/shared";
+import type { Job } from "bullmq";
 import { ParserOrchestrator } from "./parser-orchestrator.js";
 
 export class FileParsingWorker extends WorkerBase<FileParsingJob> {
@@ -31,15 +31,10 @@ export class FileParsingWorker extends WorkerBase<FileParsingJob> {
       return;
     }
 
-    const language = detectLanguage(codeFile.path);
+    const language = detectAstLanguage(codeFile.path);
 
     if (language !== null) {
-      await this.parserOrchestrator.parse(
-        codeFile.id,
-        codeFile.path,
-        codeFile.content,
-        language
-      );
+      await this.parserOrchestrator.parse(codeFile.id, codeFile.path, codeFile.content, language);
     }
 
     await getEmbeddingGenerationQueue().add("generate-embeddings", {
@@ -47,5 +42,39 @@ export class FileParsingWorker extends WorkerBase<FileParsingJob> {
       fileId: codeFile.id,
       chunkCount: 0
     });
+  }
+
+  protected override async onPermanentFailure(
+    job: Job<FileParsingJob>,
+    error: Error
+  ): Promise<void> {
+    await prisma.codeFile.updateMany({
+      where: { id: job.data.fileId },
+      data: {
+        indexStatus: "failed",
+        indexError: errorMessage(error)
+      }
+    });
+
+    const pendingCount = await prisma.codeFile.count({
+      where: {
+        repoId: job.data.repoId,
+        indexStatus: "pending"
+      }
+    });
+
+    if (pendingCount === 0) {
+      await prisma.$transaction([
+        prisma.repository.update({
+          where: { id: job.data.repoId },
+          data: { status: "ready" }
+        }),
+        prisma.ingestionJob.updateMany({
+          where: { repoId: job.data.repoId, status: "running" },
+          data: { status: "completed", completedAt: new Date() }
+        })
+      ]);
+      await cache.invalidate(CacheKeys.repoStats(job.data.repoId));
+    }
   }
 }
