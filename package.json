@@ -11,7 +11,7 @@
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "typecheck": "turbo run typecheck && tsc -p tests/tsconfig.json",
-    "pretest": "pnpm --filter @gitpulse/db build && pnpm --filter @gitpulse/shared build",
+    "pretest": "pnpm --filter \"@gitpulse/api^...\" build",
     "test": "vitest run",
     "eval": "pnpm --filter @gitpulse/api exec tsx src/eval/run-eval.ts"
   },

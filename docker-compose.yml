@@ -84,7 +84,8 @@ services:
       context: .
       dockerfile: apps/api/Dockerfile
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql://gitpulse:gitpulse@postgres:5432/gitpulse
       REDIS_URL: redis://redis:6379
@@ -122,7 +123,8 @@ services:
       dockerfile: apps/api/Dockerfile
     command: ["node", "dist/worker.js"]
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql://gitpulse:gitpulse@postgres:5432/gitpulse
       REDIS_URL: redis://redis:6379
