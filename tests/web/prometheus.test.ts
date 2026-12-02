@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import { test } from "node:test";
+import { describe, expect, it } from "vitest";
 import {
   findMetric,
   parsePrometheusMetrics,
@@ -12,27 +11,23 @@ const fixture = `
 gitpulse_search_requests_total{strategy="bm25"} 4
 gitpulse_search_requests_total{strategy="vector"} 2
 process_resident_memory_bytes 104857600
-escaped_metric{path="line\\nquote\\\"slash\\\\"} 1
+escaped_metric{path="line\\nquote\\"slash\\\\"} 1
 `;
 
-test("parsePrometheusMetrics parses samples, labels, and comments", () => {
-  const samples = parsePrometheusMetrics(fixture);
+describe("Prometheus metrics parser", () => {
+  it("parsePrometheusMetrics parses samples, labels, and comments", () => {
+    const samples = parsePrometheusMetrics(fixture);
 
-  assert.equal(samples.length, 4);
-  assert.equal(
-    findMetric(samples, "gitpulse_search_requests_total", { strategy: "bm25" }),
-    4
-  );
-  assert.equal(findMetric(samples, "process_resident_memory_bytes"), 104857600);
-  assert.equal(
-    findMetric(samples, "escaped_metric", { path: 'line\nquote"slash\\' }),
-    1
-  );
-});
+    expect(samples).toHaveLength(4);
+    expect(findMetric(samples, "gitpulse_search_requests_total", { strategy: "bm25" })).toBe(4);
+    expect(findMetric(samples, "process_resident_memory_bytes")).toBe(104857600);
+    expect(findMetric(samples, "escaped_metric", { path: 'line\nquote"slash\\' })).toBe(1);
+  });
 
-test("sumMetric aggregates labeled series", () => {
-  const samples = parsePrometheusMetrics(fixture);
+  it("sumMetric aggregates labeled series", () => {
+    const samples = parsePrometheusMetrics(fixture);
 
-  assert.equal(sumMetric(samples, "gitpulse_search_requests_total"), 6);
-  assert.equal(sumMetric(samples, "missing_metric"), 0);
+    expect(sumMetric(samples, "gitpulse_search_requests_total")).toBe(6);
+    expect(sumMetric(samples, "missing_metric")).toBe(0);
+  });
 });
