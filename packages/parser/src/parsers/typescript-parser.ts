@@ -1,109 +1,99 @@
 import {
-  Node,
-  Project,
-  SyntaxKind,
   type CallExpression,
   type FunctionDeclaration,
   type MethodDeclaration,
+  Node,
+  Project,
+  SyntaxKind,
   type Node as TsMorphNode
 } from "ts-morph";
-import { emptyParseResult, type ParseResult, type ParsedExport } from "../types.js";
+import {
+  emptyParseResult,
+  type ParsedCall,
+  type ParsedExport,
+  type ParseResult
+} from "../types.js";
 
-const routeMethods = new Set(["get", "post", "put", "delete", "use"]);
+const routeMethods = new Set(["get", "post", "put", "patch", "delete", "use"]);
+
+const sharedProject = new Project({
+  useInMemoryFileSystem: true,
+  compilerOptions: {
+    allowJs: true
+  }
+});
 
 const isExternalImport = (source: string): boolean => {
-  return !source.startsWith(".") && !source.startsWith("/");
+  return !source.startsWith(".") && !source.startsWith("/") && !source.startsWith("@/");
 };
 
-const isNodeExported = (node: TsMorphNode): boolean => {
-  return Node.isExportable(node) ? node.isExported() : false;
+const functionName = (node: FunctionDeclaration | MethodDeclaration): string | null => {
+  return node.getName() ?? null;
 };
 
-const lineNumber = (node: TsMorphNode): number => {
-  return node.getStartLineNumber();
-};
-
-const endLineNumber = (node: TsMorphNode): number => {
-  return node.getEndLineNumber();
-};
-
-const functionName = (
-  node: FunctionDeclaration | MethodDeclaration
-): string | null => {
-  if (Node.isFunctionDeclaration(node)) {
-    return node.getName() ?? null;
-  }
-
-  return node.getName();
-};
-
-const calleeName = (callExpression: CallExpression): string | null => {
+const callDescriptor = (
+  callExpression: CallExpression
+): { callee: string; qualifier?: string } | null => {
   const expression = callExpression.getExpression();
 
   if (Node.isIdentifier(expression)) {
-    return expression.getText();
+    return { callee: expression.getText() };
   }
 
   if (Node.isPropertyAccessExpression(expression)) {
-    return expression.getName();
+    const receiver = expression.getExpression();
+    return {
+      callee: expression.getName(),
+      qualifier: Node.isIdentifier(receiver) ? receiver.getText() : undefined
+    };
   }
 
   return null;
 };
 
 const exportedType = (node: TsMorphNode): ParsedExport["type"] | null => {
-  if (Node.isFunctionDeclaration(node)) {
-    return "function";
-  }
-
-  if (Node.isClassDeclaration(node)) {
-    return "class";
-  }
-
-  if (Node.isVariableStatement(node)) {
-    return "variable";
-  }
-
+  if (Node.isFunctionDeclaration(node)) return "function";
+  if (Node.isClassDeclaration(node)) return "class";
+  if (Node.isVariableStatement(node)) return "variable";
   return null;
 };
 
 const isRouteCall = (callExpression: CallExpression): boolean => {
   const expression = callExpression.getExpression();
-
   if (!Node.isPropertyAccessExpression(expression)) {
     return false;
   }
 
   const receiver = expression.getExpression().getText();
   return (
-    (receiver === "router" || receiver === "app") &&
+    (receiver === "router" || receiver === "app" || receiver === "fastify") &&
     routeMethods.has(expression.getName())
   );
 };
 
-export const parseTypeScript = (
-  filePath: string,
-  content: string
-): ParseResult => {
+export const parseTypeScript = (filePath: string, content: string): ParseResult => {
+  const virtualPath = filePath.startsWith("/") ? filePath : `/${filePath}`;
+  let sourceFile: ReturnType<Project["createSourceFile"]> | null = null;
+
   try {
-    const project = new Project({
-      useInMemoryFileSystem: true,
-      compilerOptions: {
-        allowJs: true
-      }
-    });
-    const sourceFile = project.createSourceFile(filePath, content, {
+    sourceFile = sharedProject.createSourceFile(virtualPath, content, {
       overwrite: true
     });
     const result = emptyParseResult();
 
     for (const importDeclaration of sourceFile.getImportDeclarations()) {
       const source = importDeclaration.getModuleSpecifierValue();
+      const specifiers = importDeclaration
+        .getNamedImports()
+        .map((specifier) => specifier.getAliasNode()?.getText() ?? specifier.getName());
+      const defaultSpecifier = importDeclaration.getDefaultImport()?.getText();
+      const namespaceSpecifier = importDeclaration.getNamespaceImport()?.getText();
+
       result.imports.push({
         source,
-        specifiers: importDeclaration
-          .getNamedImports()
-          .map((specifier) => specifier.getName()),
+        specifiers,
+        defaultSpecifier,
+        namespaceSpecifier,
         isExternal: isExternalImport(source)
       });
     }
@@ -116,8 +106,8 @@ export const parseTypeScript = (
 
       result.functions.push({
         name,
-        startLine: lineNumber(fn),
-        endLine: endLineNumber(fn),
+        startLine: fn.getStartLineNumber(),
+        endLine: fn.getEndLineNumber(),
         params: fn.getParameters().map((parameter) => parameter.getName()),
         returnType: fn.getReturnTypeNode()?.getText(),
         isExported: fn.isExported()
@@ -132,8 +122,8 @@ export const parseTypeScript = (
 
       result.classes.push({
         name,
-        startLine: lineNumber(cls),
-        endLine: endLineNumber(cls),
+        startLine: cls.getStartLineNumber(),
+        endLine: cls.getEndLineNumber(),
         isExported: cls.isExported()
       });
     }
@@ -141,8 +131,8 @@ export const parseTypeScript = (
     for (const iface of sourceFile.getInterfaces()) {
       result.interfaces.push({
         name: iface.getName(),
-        startLine: lineNumber(iface),
-        endLine: endLineNumber(iface)
+        startLine: iface.getStartLineNumber(),
+        endLine: iface.getEndLineNumber()
       });
     }
 
@@ -151,6 +141,15 @@ export const parseTypeScript = (
         result.exports.push({
           name: namedExport.getName(),
           type: "variable"
+        });
+      }
+
+      const reexportSource = exportDeclaration.getModuleSpecifierValue();
+      if (reexportSource !== undefined) {
+        result.imports.push({
+          source: reexportSource,
+          specifiers: exportDeclaration.getNamedExports().map((named) => named.getName()),
+          isExternal: isExternalImport(reexportSource)
         });
       }
     }
@@ -164,7 +163,7 @@ export const parseTypeScript = (
         continue;
       }
 
-      if (!isNodeExported(statement)) {
+      if (!Node.isExportable(statement) || !statement.isExported()) {
         continue;
       }
 
@@ -175,18 +174,12 @@ export const parseTypeScript = (
 
       if (Node.isVariableStatement(statement)) {
         for (const declaration of statement.getDeclarations()) {
-          result.exports.push({
-            name: declaration.getName(),
-            type
-          });
+          result.exports.push({ name: declaration.getName(), type });
         }
         continue;
       }
 
-      if (
-        Node.isFunctionDeclaration(statement) ||
-        Node.isClassDeclaration(statement)
-      ) {
+      if (Node.isFunctionDeclaration(statement) || Node.isClassDeclaration(statement)) {
         const name = statement.getName();
         if (name !== undefined) {
           result.exports.push({ name, type });
@@ -194,9 +187,7 @@ export const parseTypeScript = (
       }
     }
 
-    for (const callExpression of sourceFile.getDescendantsOfKind(
-      SyntaxKind.CallExpression
-    )) {
+    for (const callExpression of sourceFile.getDescendantsOfKind(SyntaxKind.CallExpression)) {
       if (!isRouteCall(callExpression)) {
         continue;
       }
@@ -212,7 +203,7 @@ export const parseTypeScript = (
         result.routes.push({
           method: expression.getName(),
           path: firstArg.getLiteralValue(),
-          line: lineNumber(callExpression)
+          line: callExpression.getStartLineNumber()
         });
       }
     }
@@ -228,12 +219,15 @@ export const parseTypeScript = (
         continue;
       }
 
-      for (const callExpression of callable.getDescendantsOfKind(
-        SyntaxKind.CallExpression
-      )) {
-        const callee = calleeName(callExpression);
-        if (callee !== null && callee !== caller) {
-          result.callGraph.push({ caller, callee });
+      for (const callExpression of callable.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const descriptor = callDescriptor(callExpression);
+        if (descriptor !== null && descriptor.callee !== caller) {
+          const call: ParsedCall = {
+            caller,
+            callee: descriptor.callee,
+            ...(descriptor.qualifier !== undefined ? { qualifier: descriptor.qualifier } : {})
+          };
+          result.callGraph.push(call);
         }
       }
     }
@@ -241,5 +235,9 @@ export const parseTypeScript = (
     return result;
   } catch {
     return emptyParseResult();
+  } finally {
+    if (sourceFile !== null) {
+      sharedProject.removeSourceFile(sourceFile);
+    }
   }
 };

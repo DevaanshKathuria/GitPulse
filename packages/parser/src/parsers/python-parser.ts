@@ -1,36 +1,17 @@
-import Parser, { type SyntaxNode } from "tree-sitter";
 import Python from "tree-sitter-python";
 import { emptyParseResult, type ParseResult } from "../types.js";
+import { fieldText, nodeEndLine, nodeLine, parseTree, walk } from "./tree-sitter-utils.js";
 
-const nodeLine = (node: SyntaxNode): number => node.startPosition.row + 1;
-const nodeEndLine = (node: SyntaxNode): number => node.endPosition.row + 1;
-
-const walk = (node: SyntaxNode, visit: (current: SyntaxNode) => void): void => {
-  visit(node);
-
-  for (const child of node.namedChildren) {
-    walk(child, visit);
-  }
-};
-
-const fieldText = (node: SyntaxNode, fieldName: string): string | null => {
-  return node.childForFieldName(fieldName)?.text ?? null;
-};
-
-const isModuleLevelDefinition = (node: SyntaxNode): boolean => {
+const isModuleLevelDefinition = (node: Parameters<typeof walk>[0]): boolean => {
   if (node.parent?.type === "module") {
     return true;
   }
 
-  return (
-    node.parent?.type === "decorated_definition" &&
-    node.parent.parent?.type === "module"
-  );
+  return node.parent?.type === "decorated_definition" && node.parent.parent?.type === "module";
 };
 
-const decoratorNames = (node: SyntaxNode): string[] => {
-  const decoratedDefinition =
-    node.parent?.type === "decorated_definition" ? node.parent : null;
+const decoratorNames = (node: Parameters<typeof walk>[0]): string[] => {
+  const decoratedDefinition = node.parent?.type === "decorated_definition" ? node.parent : null;
 
   if (decoratedDefinition === null) {
     return [];
@@ -41,17 +22,25 @@ const decoratorNames = (node: SyntaxNode): string[] => {
     .map((decorator) => decorator.text.replace(/^@/, "").trim());
 };
 
-const importSource = (node: SyntaxNode): string | null => {
+const importSource = (node: Parameters<typeof walk>[0]): string | null => {
   if (node.type === "import_statement") {
-    return node.text.replace(/^import\s+/, "").split(/\s+as\s+/)[0] ?? null;
+    return (
+      node.text
+        .replace(/^import\s+/, "")
+        .split(/\s+as\s+/)[0]
+        ?.trim() ?? null
+    );
   }
 
   if (node.type === "import_from_statement") {
     const moduleName = node.childForFieldName("module_name")?.text;
-    const dottedName = node.namedChildren.find(
-      (child) => child.type === "dotted_name"
-    )?.text;
-    return moduleName ?? dottedName ?? null;
+    const dottedName = node.namedChildren.find((child) => child.type === "dotted_name")?.text;
+    const relativePrefix = node.text.match(/^from\s+(\.+)/)?.[1] ?? "";
+    const target = moduleName ?? dottedName ?? "";
+    if (relativePrefix.length > 0) {
+      return `${relativePrefix}${target.replace(/^\.+/, "")}`;
+    }
+    return target.length > 0 ? target : null;
   }
 
   return null;
@@ -59,9 +48,7 @@ const importSource = (node: SyntaxNode): string | null => {
 
 export const parsePython = (content: string): ParseResult => {
   try {
-    const parser = new Parser();
-    parser.setLanguage(Python as Parser.Language);
-    const tree = parser.parse(content);
+    const tree = parseTree(Python, content);
     const result = emptyParseResult();
 
     walk(tree.rootNode, (node) => {
@@ -71,16 +58,17 @@ export const parsePython = (content: string): ParseResult => {
           return;
         }
 
+        const exported = isModuleLevelDefinition(node);
         result.functions.push({
           name,
           startLine: nodeLine(node),
           endLine: nodeEndLine(node),
           params: [],
-          isExported: isModuleLevelDefinition(node),
+          isExported: exported,
           decorators: decoratorNames(node)
         });
 
-        if (isModuleLevelDefinition(node)) {
+        if (exported) {
           result.exports.push({ name, type: "function" });
         }
       }
@@ -91,14 +79,15 @@ export const parsePython = (content: string): ParseResult => {
           return;
         }
 
+        const exported = isModuleLevelDefinition(node);
         result.classes.push({
           name,
           startLine: nodeLine(node),
           endLine: nodeEndLine(node),
-          isExported: isModuleLevelDefinition(node)
+          isExported: exported
         });
 
-        if (isModuleLevelDefinition(node)) {
+        if (exported) {
           result.exports.push({ name, type: "class" });
         }
       }
@@ -109,7 +98,7 @@ export const parsePython = (content: string): ParseResult => {
           result.imports.push({
             source,
             specifiers: [],
-            isExternal: true
+            isExternal: !source.startsWith(".")
           });
         }
       }

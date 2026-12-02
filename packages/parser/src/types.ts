@@ -18,6 +18,8 @@ export interface ParsedClass {
 export interface ParsedImport {
   source: string;
   specifiers: string[];
+  defaultSpecifier?: string;
+  namespaceSpecifier?: string;
   isExternal: boolean;
 }
 
@@ -41,6 +43,7 @@ export interface ParsedRoute {
 export interface ParsedCall {
   caller: string;
   callee: string;
+  qualifier?: string;
 }
 
 export interface ParseResult {

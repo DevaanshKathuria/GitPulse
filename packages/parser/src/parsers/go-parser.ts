@@ -1,35 +1,12 @@
-import Parser, { type SyntaxNode } from "tree-sitter";
 import Go from "tree-sitter-go";
 import { emptyParseResult, type ParseResult } from "../types.js";
+import { fieldText, nodeEndLine, nodeLine, parseTree, walk } from "./tree-sitter-utils.js";
 
-const nodeLine = (node: SyntaxNode): number => node.startPosition.row + 1;
-const nodeEndLine = (node: SyntaxNode): number => node.endPosition.row + 1;
-
-const walk = (node: SyntaxNode, visit: (current: SyntaxNode) => void): void => {
-  visit(node);
-
-  for (const child of node.namedChildren) {
-    walk(child, visit);
-  }
-};
-
-const fieldText = (node: SyntaxNode, fieldName: string): string | null => {
-  return node.childForFieldName(fieldName)?.text ?? null;
-};
-
-const cleanImportPath = (text: string): string => {
-  return text.replace(/^"/, "").replace(/"$/, "");
-};
-
-const isExternalImport = (source: string): boolean => {
-  return !source.startsWith(".");
-};
+const cleanImportPath = (text: string): string => text.replace(/^"/, "").replace(/"$/, "");
 
 export const parseGo = (content: string): ParseResult => {
   try {
-    const parser = new Parser();
-    parser.setLanguage(Go as Parser.Language);
-    const tree = parser.parse(content);
+    const tree = parseTree(Go, content);
     const result = emptyParseResult();
 
     walk(tree.rootNode, (node) => {
@@ -39,31 +16,36 @@ export const parseGo = (content: string): ParseResult => {
           return;
         }
 
+        const isExported = /^[A-Z]/.test(name);
         result.functions.push({
           name,
           startLine: nodeLine(node),
           endLine: nodeEndLine(node),
           params: [],
-          isExported: /^[A-Z]/.test(name)
+          isExported
         });
 
-        result.exports.push({ name, type: "function" });
+        if (isExported) {
+          result.exports.push({ name, type: "function" });
+        }
       }
 
       if (node.type === "type_spec") {
         const name = fieldText(node, "name");
-        const hasStruct = node.namedChildren.some(
-          (child) => child.type === "struct_type"
-        );
+        const hasStruct = node.namedChildren.some((child) => child.type === "struct_type");
 
         if (name !== null && hasStruct) {
+          const isExported = /^[A-Z]/.test(name);
           result.classes.push({
             name,
             startLine: nodeLine(node),
             endLine: nodeEndLine(node),
-            isExported: /^[A-Z]/.test(name)
+            isExported
           });
-          result.exports.push({ name, type: "class" });
+
+          if (isExported) {
+            result.exports.push({ name, type: "class" });
+          }
         }
       }
 
@@ -74,7 +56,7 @@ export const parseGo = (content: string): ParseResult => {
           result.imports.push({
             source,
             specifiers: [],
-            isExternal: isExternalImport(source)
+            isExternal: !source.startsWith(".")
           });
         }
       }
