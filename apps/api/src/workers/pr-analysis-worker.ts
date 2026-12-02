@@ -1,8 +1,4 @@
-import {
-  QUEUES,
-  WorkerBase,
-  type PRAnalysisJob
-} from "@gitpulse/queue";
+import { type PRAnalysisJob, QUEUES, WorkerBase } from "@gitpulse/queue";
 import { PRIntelligenceService } from "../services/pr-intelligence.js";
 
 interface QueueJob<TJobData> {

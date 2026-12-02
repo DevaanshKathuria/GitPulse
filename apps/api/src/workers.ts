@@ -1,14 +1,15 @@
-import { isRedisAvailable } from "@gitpulse/queue";
 import {
   getContributorAnalysisQueue,
   getEmbeddingGenerationQueue,
   getFileParsingQueue,
   getPrAnalysisQueue,
   getRepoIngestionQueue,
+  isRedisAvailable,
   QUEUES
 } from "@gitpulse/queue";
-import { logger } from "./lib/logger.js";
-import { queueDepth } from "./lib/metrics.js";
+import { createLogger, errorMessage, queueDepth, safeMetric } from "@gitpulse/shared";
+
+const logger = createLogger("gitpulse-worker");
 
 type ManagedWorker = {
   close: () => Promise<void>;
@@ -31,10 +32,10 @@ const observeQueueDepth = async (): Promise<void> => {
   await Promise.all(
     queues.map(async ([name, queue]) => {
       try {
-        queueDepth.set({ queue: name }, await queue.getWaitingCount());
+        const waiting = await queue.getWaitingCount();
+        safeMetric(() => queueDepth.set({ queue: name }, waiting));
       } catch (error: unknown) {
-        const message = error instanceof Error ? error.message : "Unknown queue error";
-        logger.debug({ queue: name, error: message }, "queue depth polling failed");
+        logger.debug({ queue: name, error: errorMessage(error) }, "queue depth polling failed");
       }
     })
   );
@@ -51,22 +52,20 @@ const startQueueDepthPolling = (): void => {
   }, queueDepthPollSeconds * 1000);
 };
 
-export const startWorkers = async (): Promise<void> => {
+export const startWorkers = async (): Promise<boolean> => {
   if (workers.length > 0) {
-    return;
+    return true;
   }
 
   if (!(await isRedisAvailable())) {
-    logger.warn(
-      "redis is not reachable; queue workers are disabled for this api process"
-    );
-    return;
+    logger.warn("redis is not reachable; queue workers are disabled");
+    return false;
   }
 
   const [
-    { IngestionWorker },
+    { IngestionService, IngestionWorker },
     { FileParsingWorker },
-    { EmbeddingWorker },
+    { CodeIndexer, EmbeddingWorker },
     { PRAnalysisWorker },
     { ContributorAnalysisWorker }
   ] = await Promise.all([
@@ -77,14 +76,21 @@ export const startWorkers = async (): Promise<void> => {
     import("./workers/contributor-analysis-worker.js")
   ]);
 
+  const codeIndexer = new CodeIndexer();
+  const ingestionService = new IngestionService(process.env.GITHUB_TOKEN, (fileIds) =>
+    codeIndexer.deleteFiles(fileIds)
+  );
+
   workers = [
-    new IngestionWorker(),
+    new IngestionWorker(ingestionService),
     new FileParsingWorker(),
-    new EmbeddingWorker(),
+    new EmbeddingWorker(codeIndexer),
     new PRAnalysisWorker(),
     new ContributorAnalysisWorker()
   ];
   startQueueDepthPolling();
+  logger.info({ workerCount: workers.length }, "queue workers started");
+  return true;
 };
 
 export const shutdownWorkers = async (): Promise<void> => {

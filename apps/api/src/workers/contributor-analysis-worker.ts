@@ -1,8 +1,4 @@
-import {
-  QUEUES,
-  WorkerBase,
-  type ContributorAnalysisJob
-} from "@gitpulse/queue";
+import { type ContributorAnalysisJob, QUEUES, WorkerBase } from "@gitpulse/queue";
 import { ContributorIntelligenceService } from "../services/contributor-intelligence.js";
 
 interface QueueJob<TJobData> {
@@ -12,9 +8,7 @@ interface QueueJob<TJobData> {
 export class ContributorAnalysisWorker extends WorkerBase<ContributorAnalysisJob> {
   private readonly contributorIntelligenceService: ContributorIntelligenceService;
 
-  public constructor(
-    contributorIntelligenceService = new ContributorIntelligenceService()
-  ) {
+  public constructor(contributorIntelligenceService = new ContributorIntelligenceService()) {
     super(QUEUES.CONTRIBUTOR_ANALYSIS, 1);
     this.contributorIntelligenceService = contributorIntelligenceService;
   }
