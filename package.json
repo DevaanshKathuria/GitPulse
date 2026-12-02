@@ -3,21 +3,17 @@
   "private": true,
   "packageManager": "pnpm@9.15.4",
   "engines": {
-    "node": ">=20 <24"
+    "node": ">=24 <25"
   },
   "scripts": {
-    "dev": "turbo run dev",
+    "dev": "turbo run dev dev:worker",
     "build": "turbo run build",
-    "lint": "turbo run lint",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
     "typecheck": "turbo run typecheck && tsc -p tests/tsconfig.json",
-    "pretest": "pnpm --filter @gitpulse/db build",
-    "test": "tsx --test tests/**/*.test.ts",
+    "pretest": "pnpm --filter @gitpulse/db build && pnpm --filter @gitpulse/shared build",
+    "test": "vitest run",
     "eval": "pnpm --filter @gitpulse/api exec tsx src/eval/run-eval.ts"
-  },
-  "ts-node": {
-    "esm": true,
-    "experimentalResolver": true,
-    "experimentalSpecifierResolution": "node"
   },
   "pnpm": {
     "overrides": {
@@ -26,10 +22,11 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^22.20.1",
-    "ts-node": "^10.9.2",
-    "tsx": "^4.23.13",
-    "turbo": "^2.10.12",
-    "typescript": "^5.9.3"
+    "@biomejs/biome": "^2.6.9",
+    "@types/node": "^24.19.4",
+    "tsx": "^4.23.15",
+    "turbo": "^2.11.13",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
   }
 }

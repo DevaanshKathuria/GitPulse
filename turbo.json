@@ -9,8 +9,9 @@
       "cache": false,
       "persistent": true
     },
-    "lint": {
-      "dependsOn": ["build", "^build"]
+    "dev:worker": {
+      "cache": false,
+      "persistent": true
     },
     "typecheck": {
       "dependsOn": ["build", "^build"]
