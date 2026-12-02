@@ -37,9 +37,10 @@ model Commit {
   filesChanged Json?
   createdAt    DateTime   @default(now())
 
-  repo         Repository @relation(fields: [repoId], references: [id])
+  repo         Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, sha])
+  @@index([repoId, timestamp])
 }
 
 model PullRequest {
@@ -57,7 +58,7 @@ model PullRequest {
   createdAt   DateTime   @default(now())
   updatedAt   DateTime   @updatedAt
 
-  repo        Repository @relation(fields: [repoId], references: [id])
+  repo        Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, number])
 }
@@ -72,7 +73,7 @@ model Issue {
   cluster   String?
   createdAt DateTime   @default(now())
 
-  repo      Repository @relation(fields: [repoId], references: [id])
+  repo      Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, number])
 }
@@ -85,14 +86,17 @@ model CodeFile {
   content      String?         @db.Text
   lastModified DateTime?
   indexedAt    DateTime?
+  indexStatus  String          @default("pending") // pending | indexed | failed
+  indexError   String?
   createdAt    DateTime        @default(now())
   updatedAt    DateTime        @updatedAt
 
-  repo         Repository      @relation(fields: [repoId], references: [id])
+  repo         Repository      @relation(fields: [repoId], references: [id], onDelete: Cascade)
   astNodes     ASTNode[]
   chunks       EmbeddingChunk[]
 
   @@unique([repoId, path])
+  @@index([repoId, indexStatus])
 }
 
 model ASTNode {
@@ -105,7 +109,9 @@ model ASTNode {
   metadata  Json?
   createdAt DateTime @default(now())
 
-  file      CodeFile @relation(fields: [fileId], references: [id])
+  file      CodeFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([fileId, type])
 }
 
 model DependencyEdge {
@@ -116,6 +122,7 @@ model DependencyEdge {
   type     String // import | export | call
 
   @@unique([repoId, fromFile, toFile, type])
+  @@index([repoId])
 }
 
 model Contributor {
@@ -130,7 +137,7 @@ model Contributor {
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
-  repo         Repository @relation(fields: [repoId], references: [id])
+  repo         Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
 
   @@unique([repoId, login])
 }
@@ -144,7 +151,7 @@ model EmbeddingChunk {
   metadata      Json?
   createdAt     DateTime @default(now())
 
-  file          CodeFile @relation(fields: [fileId], references: [id])
+  file          CodeFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
 
   @@unique([fileId, chunkIndex])
 }
@@ -159,7 +166,7 @@ model IngestionJob {
   metadata    Json?
   createdAt   DateTime   @default(now())
 
-  repo        Repository @relation(fields: [repoId], references: [id])
+  repo        Repository @relation(fields: [repoId], references: [id], onDelete: Cascade)
 }
 
 model RetrievalLog {

@@ -1,6 +1,12 @@
+import {
+  createLogger,
+  errorMessage,
+  getRedisConnection,
+  QUEUES,
+  type QueueName
+} from "@gitpulse/shared";
 import { Queue } from "bullmq";
-import pino from "pino";
-import { defaultJobOptions, redisConnection } from "./config.js";
+import { defaultJobOptions } from "./config.js";
 import type {
   ContributorAnalysisJob,
   EmbeddingJob,
@@ -9,54 +15,26 @@ import type {
   RepoIngestionJob
 } from "./jobs.js";
 
-export const QUEUES = {
-  REPO_INGESTION: "repo-ingestion",
-  FILE_PARSING: "file-parsing",
-  EMBEDDING_GENERATION: "embedding-generation",
-  PR_ANALYSIS: "pr-analysis",
-  CONTRIBUTOR_ANALYSIS: "contributor-analysis"
-} as const;
+export { QUEUES, type QueueName };
 
-export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
-
-const logger = pino({ name: "gitpulse-queue" });
+const logger = createLogger("gitpulse-queue");
 const queues = new Map<QueueName, Queue<object>>();
-
-const errorMessage = (error: Error): string => {
-  return error.message.length > 0 ? error.message : error.name;
-};
-
-const attachQueueErrorLogger = <TJobData extends object>(
-  queue: Queue<TJobData>,
-  queueName: QueueName
-): Queue<TJobData> => {
-  queue.on("error", (error) => {
-    logger.error(
-      {
-        queue: queueName,
-        error: errorMessage(error)
-      },
-      "queue error"
-    );
-  });
-
-  return queue;
-};
 
 const getQueue = <TJobData extends object>(queueName: QueueName): Queue<TJobData> => {
   const existingQueue = queues.get(queueName);
-
   if (existingQueue !== undefined) {
     return existingQueue as unknown as Queue<TJobData>;
   }
 
-  const queue = attachQueueErrorLogger(
-    new Queue<TJobData>(queueName, {
-      connection: redisConnection,
-      defaultJobOptions
-    }),
-    queueName
-  );
+  const queue = new Queue<TJobData>(queueName, {
+    connection: getRedisConnection(),
+    defaultJobOptions
+  });
+
+  queue.on("error", (error) => {
+    logger.error({ queue: queueName, error: errorMessage(error) }, "queue error");
+  });
+
   queues.set(queueName, queue as unknown as Queue<object>);
   return queue;
 };
