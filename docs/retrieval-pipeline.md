@@ -2,11 +2,11 @@
 
 ## Chunking Strategy
 
-GitPulse uses AST-aware chunking when parser output exists for a file. Functions and classes become first-class chunks with file path, language, symbol name, and line metadata. Large symbols are split into overlapping windows to preserve context without oversized embedding requests. Unsupported files or files without AST nodes fall back to sliding windows.
+GitPulse uses AST-aware chunking when parser output exists for the four AST-supported languages (`typescript`, `javascript`, `python`, `go`). Functions and classes become first-class chunks with file path, language, symbol name, and line metadata. Large symbols (>1,500 estimated tokens) are split into overlapping windows to preserve context without oversized embedding requests. All other files or files without AST nodes fall back to 512-token sliding windows with 128-token overlap.
 
 ```mermaid
 flowchart LR
-  CodeFile["CodeFile content"] --> HasAST{"AST nodes?"}
+  CodeFile["CodeFile content"] --> HasAST{"AST nodes in TS/JS/Py/Go?"}
   HasAST -->|yes| SymbolChunks["Function/class chunks"]
   HasAST -->|no| Windows["Sliding windows"]
   SymbolChunks --> Chunks["Normalized chunks"]
@@ -15,22 +15,22 @@ flowchart LR
 
 ## Embedding Generation And Caching
 
-The embedding worker batches chunks in groups of at most 50 and sends them to `text-embedding-3-small`. Embeddings are cached in Redis by content hash for seven days. Cache hits avoid repeated OpenAI calls when the same chunk content appears again.
+The embedding worker batches chunks in groups of at most 50 and sends them to the configured OpenAI-compatible provider (Google Gemini `gemini-embedding-001`, local Ollama `nomic-embed-text`, or OpenAI `text-embedding-3-small`). Embeddings are cached in Redis by `model:content` SHA-256 hash for seven days.
 
-## Hybrid Fusion
+## Keyword Indexing (`code_analyzer`)
 
-Hybrid search runs vector retrieval and BM25 keyword retrieval, then merges ranked lists using Reciprocal Rank Fusion:
+Elasticsearch indexes code chunks using a custom `code_analyzer` configured with `word_delimiter_graph` (`split_on_case_change: true`, `split_on_numerics: true`, `preserve_original: true`) and `lowercase`, enabling accurate lexical matching on camelCase and snake_case identifiers alongside `filePath` wildcard filtering.
+
+## Hybrid Fusion & Local Reranking
+
+Hybrid search runs vector retrieval and BM25 keyword retrieval concurrently, then merges ranked lists using Reciprocal Rank Fusion:
 
 ```text
 RRF score = sum(1 / (60 + rank_i))
 ```
 
-This gives useful weight to items that rank well in either retrieval system while rewarding overlap.
-
-## Reranking
-
-When `HUGGINGFACE_API_KEY` is configured, the top fused candidates are sent to the HuggingFace cross-encoder reranker. Without that optional key, or if the request fails, GitPulse returns the RRF ordering so search remains available.
+When `RERANKER_PROVIDER` is `local` (the default), the top 20 fused candidates are reranked in-process using `@huggingface/transformers` (`Xenova/ms-marco-MiniLM-L-6-v2`). If local weights are unavailable or `RERANKER_PROVIDER=none`, GitPulse falls back gracefully to RRF ordering (or HuggingFace router when `HUGGINGFACE_API_KEY` is configured).
 
 ## Cache Layer
 
-Search responses are cached in Redis using a hash of the query, repo, strategy, filters, and `topK`. Repository architecture, contributor, bus factor, and stats endpoints also use Redis with stale-while-revalidate support. Ingestion completion invalidates architecture, contributor, bus factor, and repo stats cache keys.
+Search responses are cached in Redis using a SHA-256 hash of the query, repo, strategy, filters, and `topK`. Repository architecture, contributor, bus factor, and stats (`gitpulse:stats:v2:<repoId>`) endpoints also use Redis with stale-while-revalidate support.

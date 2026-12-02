@@ -54,6 +54,14 @@ services:
       timeout: 5s
       retries: 30
 
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["local-ai"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
   db-init:
     build:
       context: .
@@ -61,8 +69,8 @@ services:
     working_dir: /app
     command:
       - /app/packages/db/node_modules/.bin/prisma
-      - db
-      - push
+      - migrate
+      - deploy
       - --schema
       - packages/db/prisma/schema.prisma
     environment:
@@ -84,6 +92,7 @@ services:
       ELASTICSEARCH_URL: http://elasticsearch:9200
       PORT: 3001
       NODE_ENV: production
+      EMBEDDED_WORKERS: "false"
       WEB_URL: http://localhost:3000
       ALLOW_LOCAL_WEB_ORIGINS: "true"
     ports:
@@ -107,6 +116,29 @@ services:
       timeout: 5s
       retries: 20
 
+  worker:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["node", "dist/worker.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://gitpulse:gitpulse@postgres:5432/gitpulse
+      REDIS_URL: redis://redis:6379
+      QDRANT_URL: http://qdrant:6333
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      NODE_ENV: production
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+
   web:
     build:
       context: .
@@ -126,3 +158,4 @@ volumes:
   postgres_data:
   qdrant_data:
   es_data:
+  ollama_data:

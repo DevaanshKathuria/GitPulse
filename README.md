@@ -2,8 +2,8 @@
 
 > Semantic Code Intelligence & Repository Analytics Platform
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript)](https://typescriptlang.org)
-[![Node.js](https://img.shields.io/badge/Node.js-20-339933?style=flat-square&logo=node.js)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript)](https://typescriptlang.org)
+[![Node.js](https://img.shields.io/badge/Node.js-24-339933?style=flat-square&logo=node.js)](https://nodejs.org)
 [![pnpm](https://img.shields.io/badge/pnpm-9-F69220?style=flat-square&logo=pnpm)](https://pnpm.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![CI](https://github.com/DevaanshKathuria/GitPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/DevaanshKathuria/GitPulse/actions/workflows/ci.yml)
@@ -22,20 +22,20 @@ The search results come from the Docker Compose stack indexing this repository a
 
 ![GitPulse dependency graph for the indexed repository](docs/assets/gitpulse-architecture.jpg)
 
-The architecture view renders file-level dependencies with React Flow and summarizes graph health, including edge counts, circular dependencies, and unused files.
+The architecture view renders file-level dependencies with `@xyflow/react` + `@dagrejs/dagre` and summarizes graph health, including edge counts, circular dependencies, over-coupled modules, and dead-code candidates.
 
 ---
 
 ## What it does
 
-Most developer tools let you *browse* code. GitPulse lets you *understand* it.
+Most developer tools let you _browse_ code. GitPulse lets you _understand_ it.
 
 Point it at any GitHub repo and it:
 
-- **Finds code by meaning, not keywords.** Ask "where is JWT auth implemented?" and get the exact functions instead of a grep output.
-- **Maps your architecture automatically.** Generates a dependency graph of every file, detects circular dependencies, and flags over-coupled modules.
-- **Scores every PR for risk.** Analyses diffs to detect breaking changes, changed dependencies, and architectural impact before a PR is merged.
-- **Quantifies contributor ownership.** Shows who owns which subsystems, calculates bus factor per directory, and surfaces knowledge concentration risks.
+- **Finds code by meaning, not keywords.** Ask "where is rate limiting implemented?" and retrieve ranked AST-aware code chunks via vector, BM25, or hybrid search.
+- **Maps your architecture automatically.** Generates a dependency and cross-file call graph, detects circular dependencies, flags over-coupled modules, computes coupling scores, and surfaces dead-code candidates.
+- **Scores every PR for risk.** Automatically queues ingested PRs, detects AST-backed breaking symbol changes and changed dependencies, scores risk (0–100), and generates technical summaries.
+- **Quantifies contributor ownership.** Shows who owns which subsystems, calculates bus factor per directory, surfaces knowledge concentration risks, and charts 12-week commit trends.
 
 ---
 
@@ -43,38 +43,45 @@ Point it at any GitHub repo and it:
 
 ```mermaid
 flowchart TD
-  Web[Next.js web UI] --> API[Express API]
-  API --> Queue[BullMQ queues]
-  Queue --> Ingestion[Ingestion worker]
-  Queue --> Parser[AST parser]
-  Queue --> Embedding[Embedding worker]
-  Ingestion --> Data[(PostgreSQL, Redis, Qdrant, Elasticsearch)]
+  Web["Next.js 16 Web UI"] --> API["Fastify 5 API"]
+  API --> Queue["BullMQ Queues (Redis 7)"]
+  Queue --> Worker["Dedicated Worker Process"]
+  Worker --> Ingestion["Ingestion Worker (streaming tar)"]
+  Worker --> Parser["AST Parser (ts-morph / tree-sitter)"]
+  Worker --> Embedding["Embedding Worker"]
+  Worker --> PR["PR Analysis Worker"]
+  Worker --> Contrib["Contributor Analysis Worker"]
+  Ingestion --> Data["(PostgreSQL 16, Redis 7, Qdrant, Elasticsearch 8)"]
   Parser --> Data
   Embedding --> Data
+  PR --> Data
+  Contrib --> Data
 ```
 
 ---
 
 ## Tech stack
 
-| Layer | Technology |
-|---|---|
-| Language | TypeScript 5.7 (strict mode throughout) |
-| API | Express.js + Zod validation |
-| Queue | BullMQ + Redis |
-| Vector DB | Qdrant |
-| Keyword search | Elasticsearch 8 (BM25) |
-| Database | PostgreSQL 16 + Prisma ORM |
-| AST parsing | ts-morph (TypeScript), Tree-sitter (Python, Go) |
-| Embeddings | OpenAI-compatible API (OpenAI or local Ollama) |
-| Reranking | HuggingFace cross-encoder/ms-marco-MiniLM-L-6-v2 |
-| LLM | OpenAI-compatible API (OpenAI or local Ollama) |
-| Cache | Redis (ioredis) with stale-while-revalidate |
-| Metrics | Prometheus + prom-client |
-| Logging | pino (structured JSON) |
-| Frontend | Next.js 14 (App Router) + Tailwind + shadcn/ui |
-| Infra | Docker + Docker Compose + Turborepo |
-| CI/CD | GitHub Actions |
+| Layer                | Technology                                                                                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Language & Runtime   | TypeScript 5.9 (strict mode), Node.js 24 (`>=24 <25`)                                                                                                     |
+| Linting & Formatting | Biome 2                                                                                                                                                   |
+| Testing              | Vitest 5                                                                                                                                                  |
+| API                  | Fastify 5 + Zod validation (`fastify-type-provider-zod`) + `@fastify/rate-limit` + `@fastify/swagger`                                                     |
+| Queue                | BullMQ 6 + Redis 7 (separate worker process `dist/worker.js`)                                                                                             |
+| Vector DB            | Qdrant (`@qdrant/js-client-rest`)                                                                                                                         |
+| Keyword search       | Elasticsearch 8 (`code_analyzer` with `word_delimiter_graph` BM25)                                                                                        |
+| Database             | PostgreSQL 16 + Prisma 6 (`prisma migrate`)                                                                                                               |
+| AST parsing          | `ts-morph` (TypeScript, JavaScript), `tree-sitter` (Python, Go) + sliding-window fallback for other files                                                 |
+| Embeddings           | OpenAI-compatible API: Google Gemini free tier (`gemini-embedding-001`), local Ollama (`nomic-embed-text`), or OpenAI (`text-embedding-3-small`)          |
+| Reranking            | Local in-process `@huggingface/transformers` (`Xenova/ms-marco-MiniLM-L-6-v2`) with optional HuggingFace router fallback                                  |
+| LLM                  | OpenAI-compatible API: Google Gemini free tier (`gemini-2.5-flash`), local Ollama (`qwen2.5-coder:7b`), OpenAI (`gpt-4o`), or deterministic diff fallback |
+| Cache                | Redis (`ioredis`) with stale-while-revalidate                                                                                                             |
+| Metrics              | Prometheus (`prom-client`) + `/metrics` dashboard                                                                                                         |
+| Logging              | `pino` (structured JSON)                                                                                                                                  |
+| Frontend             | Next.js 16 (App Router) + React 19 + Tailwind CSS + `@xyflow/react` + `@dagrejs/dagre` + `recharts`                                                       |
+| Infra                | Docker + Docker Compose + Turborepo + pnpm 9 workspaces                                                                                                   |
+| CI/CD                | GitHub Actions                                                                                                                                            |
 
 ---
 
@@ -84,33 +91,31 @@ flowchart TD
 
 Three retrieval strategies available per query:
 
-- **Vector search:** embeds the query with text-embedding-3-small and searches Qdrant by cosine similarity
-- **BM25:** runs an Elasticsearch keyword search over all indexed code
-- **Hybrid + reranking:** uses Reciprocal Rank Fusion (RRF) to merge both result sets, then reranks the top 20 candidates with a cross-encoder
+- **Vector search:** embeds the query and searches Qdrant by cosine similarity with `repoId`, `language`, and `filePattern` filters
+- **BM25:** runs an Elasticsearch keyword search using a code-aware `word_delimiter_graph` analyzer (camelCase/snake_case splitting) with `repoId`, `language`, and `filePattern` filters
+- **Hybrid + reranking:** uses Reciprocal Rank Fusion (RRF) to merge both result sets, then reranks the top 20 candidates with local `@huggingface/transformers` (`Xenova/ms-marco-MiniLM-L-6-v2`) or an optional HuggingFace router key
 
-Chunking is AST-aware: functions and classes become their own chunks, preserving semantic boundaries instead of slicing at arbitrary character limits.
+Chunking is AST-aware for **TypeScript, JavaScript, Python, and Go**: functions and classes become their own chunks, preserving semantic boundaries. All other non-binary text files fall back to sliding-window chunking so they remain searchable.
 
 Example query:
-```
+
+```json
 POST /api/v1/search
 {
   "query": "where is rate limiting implemented?",
   "repoId": "clx...",
   "strategy": "hybrid",
-  "filters": { "language": "typescript" }
+  "filters": { "language": "typescript", "filePattern": "apps/api/*" }
 }
 ```
 
 ### AST parsing engine
 
-Every TypeScript, JavaScript, Python, and Go file is parsed after ingestion. Extracted per file:
+Every **TypeScript, JavaScript, Python, and Go** file is parsed after ingestion (`ts-morph` for TS/JS, `tree-sitter` for Python/Go). Extracted per file:
 
-- All function/class/interface declarations with line ranges
-- Import and export statements (internal vs external)
-- Express/Next.js API route declarations
-- Cross-file call graph edges
-
-Used to power: AST-aware chunking, dependency graph generation, circular dependency detection, dead code detection.
+- All function and class declarations with line ranges (plus interfaces and Fastify/Express route declarations in TS/JS)
+- Import and export statements (internal vs external, resolving NodeNext `.js` -> `.ts` ESM imports and `@/` aliases)
+- Cross-file `call` and `import` `DependencyEdge` records
 
 ### Architecture intelligence
 
@@ -118,12 +123,12 @@ Used to power: AST-aware chunking, dependency graph generation, circular depende
 GET /api/v1/repos/:id/architecture
 ```
 
-Returns a full dependency graph as nodes + edges (react-flow compatible), plus:
+Returns a dependency + call graph as nodes + edges (rendered with `@xyflow/react` and `@dagrejs/dagre`), plus:
 
 - Circular dependency list (DFS cycle detection)
-- Over-coupled modules (files with >15 dependents)
-- Dead code candidates (exported but never imported internally)
-- Module coupling scores
+- Over-coupled modules (files with `>15` dependents)
+- Module coupling scores (`fanIn`, `fanOut`, instability-weighted score)
+- Dead-code candidates (unimported files with exported symbols, excluding entrypoints and tests)
 
 ### PR intelligence
 
@@ -131,70 +136,70 @@ Returns a full dependency graph as nodes + edges (react-flow compatible), plus:
 GET /api/v1/repos/:id/prs/:prId/intelligence
 ```
 
-For every PR:
+Automatically queued during repository ingestion (when `GITHUB_TOKEN` is set) and on `pull_request` webhooks, or on-demand via the UI with live polling:
 
-- GPT-4o generated summary (3-5 sentences, technically focused)
-- Risk score (0-100) based on: files touched, critical paths, dependency changes, test coverage signals, diff size
-- Breaking change detection (removed/renamed exported symbols)
+- Concise technical summary (3–5 sentences via Gemini / Ollama / OpenAI, with a deterministic diff fallback when keyless)
+- Risk score (0–100) based on: complexity, files touched, critical paths, dependency changes, and test coverage signals
+- AST-backed breaking change detection (removed/renamed exported functions, classes, and interfaces)
 - Changed dependency map (added/removed imports)
 
 ### Contributor analytics
 
 ```
 GET /api/v1/repos/:id/bus-factor
+GET /api/v1/repos/:id/contributors/:login/activity
 ```
 
-- File ownership map from the latest 100 commits (a contributor with >50% of changes to a file owns it)
-- Bus factor per directory
-- Knowledge concentration risk: critical (1 owner), high (2 owners), medium (<=3 owners)
-- 12-week activity trend per contributor
+- File ownership map from the latest 100 commits (a contributor with `>50%` of changes to a file owns it)
+- Bus factor per top-level directory
+- Knowledge concentration risk: `critical` (1 owner), `high` (2 owners), `medium` (`<=3` owners)
+- Interactive 12-week commit activity trend chart per contributor (`recharts`)
 
 ### Async ingestion pipeline
 
-Repositories are ingested through a 4-stage queue pipeline:
+Repositories are ingested through a 5-queue BullMQ pipeline running in the dedicated worker process:
 
 ```
 repo-ingestion -> file-parsing -> embedding-generation
-                              -> pr-analysis
-                              -> contributor-analysis
+                               -> pr-analysis
+                               -> contributor-analysis
 ```
 
-Repository source is downloaded as a single GitHub tarball instead of one API request per file, so public repositories can be indexed without exhausting GitHub's unauthenticated rate limit. A repository remains in `indexing` until every file has completed parsing and search indexing.
+Repository source is streamed as a single GitHub tarball (`tar-stream` + `zlib.createGunzip()`) with a 500 KB per-file cap, and deleted files are pruned from PostgreSQL, Qdrant, and Elasticsearch on re-sync. Individual file failures mark `indexStatus = "failed"` after 3 retry attempts so one bad file cannot stall the repository in `indexing` indefinitely.
 
-All jobs are: idempotent (safe to re-run), retry-safe (3 attempts, exponential backoff), and failure-isolated (one file failing does not block the rest of the repo).
+All jobs are idempotent, retry-safe (3 attempts, exponential backoff), and failure-isolated.
 
 ---
 
-## Measured retrieval evaluation
+## Historical retrieval evaluation baseline
 
-Measured locally on August 13, 2026 after indexing this repository (122 files). The dataset contains 20 manually labeled developer-intent queries and uses exact repository-relative file paths as relevance judgments.
+The table below reflects the baseline measured locally on **August 13, 2026** (prior to the Elasticsearch `code_analyzer` and local `@huggingface/transformers` reranker upgrades) after indexing 122 files of this repository with `text-embedding-3-small` and 20 labeled developer-intent queries:
 
-| Strategy | Recall@5 | Recall@10 | MRR | nDCG@10 | Mean latency | p95 latency |
-|---|---:|---:|---:|---:|---:|---:|
-| BM25 | 35.0% | 55.0% | 0.197 | 0.279 | 21ms | 19ms |
-| Vector | **95.0%** | **95.0%** | **0.749** | **0.798** | 631ms | 1034ms |
-| Hybrid (RRF) | 75.0% | 90.0% | 0.477 | 0.576 | 642ms | 1143ms |
+| Strategy     |  Recall@5 | Recall@10 |       MRR |   nDCG@10 | Mean latency | p95 latency |
+| ------------ | --------: | --------: | --------: | --------: | -----------: | ----------: |
+| BM25         |     35.0% |     55.0% |     0.197 |     0.279 |         21ms |        19ms |
+| Vector       | **95.0%** | **95.0%** | **0.749** | **0.798** |        631ms |      1034ms |
+| Hybrid (RRF) |     75.0% |     90.0% |     0.477 |     0.576 |        642ms |      1143ms |
 
-Pure vector search outperformed hybrid retrieval on this benchmark. The weaker BM25 rankings introduced noise during RRF fusion for these developer-intent queries, so vector search was the strongest strategy for this corpus.
-
-The evaluator clears each query's cached embedding before vector and hybrid searches, so those latency figures include embedding generation. Warm-cache latency was not measured. The BM25 mean exceeds its p95 because one 159ms request raised the mean while the other 19 requests completed in 19ms or less. This is a small project-specific regression benchmark, not a general retrieval claim. The complete methodology, limitations, and per-query results are in [`docs/benchmarks.md`](docs/benchmarks.md).
+See [`docs/benchmarks.md`](docs/benchmarks.md) for methodology, per-query results, and instructions to re-run `pnpm eval -- --repoId <your-repo-id>` against your live stack.
 
 ---
 
 ## Project structure
 
-| Path | Purpose |
-|---|---|
-| `apps/api` | Express REST API and BullMQ workers |
-| `apps/web` | Next.js frontend |
-| `packages/db` | Prisma schema and database client |
-| `packages/queue` | Queue definitions and worker base classes |
-| `packages/parser` | AST parsing and dependency graph generation |
-| `packages/retrieval` | Chunking, embeddings, and hybrid retrieval |
-| `packages/shared` | Shared TypeScript types and constants |
-| `tests` | Unit tests for ingestion, parsing, retrieval, and API services |
-| `docs` | Architecture, pipeline, benchmark, and design documentation |
-| `.github/workflows/ci.yml` | Typecheck, lint, test, and Docker build jobs |
+| Path                       | Purpose                                                                                         |
+| -------------------------- | ----------------------------------------------------------------------------------------------- |
+| `apps/api`                 | Fastify 5 REST API (`src/index.ts`) and BullMQ worker entrypoint (`src/worker.ts`)              |
+| `apps/web`                 | Next.js 16 + React 19 frontend                                                                  |
+| `packages/shared`          | Shared constants, Redis/cache, Pino logger, Prometheus metrics, and utilities                   |
+| `packages/db`              | Prisma 6 schema, migrations, and PostgreSQL client                                              |
+| `packages/queue`           | BullMQ queue definitions and `WorkerBase`                                                       |
+| `packages/ingestion`       | Streaming GitHub archive ingestion and Fastify webhook handler                                  |
+| `packages/parser`          | AST parsing (`ts-morph`, `tree-sitter`) and dependency/coupling graph builder                   |
+| `packages/retrieval`       | AST-aware chunking, Gemini/Ollama/OpenAI embeddings, Qdrant, Elasticsearch, and local reranking |
+| `tests`                    | Vitest unit and Fastify integration tests                                                       |
+| `docs`                     | Architecture, pipeline, OpenAPI, benchmark, and design documentation                            |
+| `.github/workflows/ci.yml` | Biome lint, typecheck, Vitest, build, and Docker build jobs                                     |
 
 ---
 
@@ -203,16 +208,19 @@ The evaluator clears each query's cached embedding before vector and hybrid sear
 ### Prerequisites
 
 - Docker + Docker Compose
-- Node.js 20 (see [`.nvmrc`](.nvmrc))
+- Node.js 24 (see [`.nvmrc`](.nvmrc))
 - pnpm 9+
 
-No API keys are required to index and BM25-search a public repository. Optional keys unlock additional capabilities:
+No API keys are required to index and BM25-search a public repository. Free AI providers are supported out of the box:
 
-| Variable | Required for |
-|---|---|
-| `GITHUB_TOKEN` | Private repositories and full commit/PR/contributor analytics |
-| `OPENAI_API_KEY` | Vector embeddings and semantic/vector search |
-| `HUGGINGFACE_API_KEY` | Authenticated cross-encoder reranking |
+| Variable              | Required for                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------- |
+| `GITHUB_TOKEN`        | Private repositories and full commit/PR/contributor analytics                                     |
+| `GEMINI_API_KEY`      | Free-tier Google Gemini embeddings (`gemini-embedding-001`) and PR summaries (`gemini-2.5-flash`) |
+| `OLLAMA_BASE_URL`     | 100% free local Ollama embeddings (`nomic-embed-text`) and PR summaries (`qwen2.5-coder:7b`)      |
+| `OPENAI_API_KEY`      | Optional OpenAI embeddings and PR summaries                                                       |
+| `RERANKER_PROVIDER`   | `local` (default, free in-process Transformers.js), `huggingface`, or `none`                      |
+| `HUGGINGFACE_API_KEY` | Optional authenticated HuggingFace router reranking                                               |
 
 ### 1. Clone and install
 
@@ -226,22 +234,24 @@ pnpm install
 
 ```bash
 cp .env.example .env
-# Add optional API keys for the capabilities listed above
+# Add optional GEMINI_API_KEY / GITHUB_TOKEN or use local Ollama
 ```
 
 ### 3. Start infrastructure
 
 ```bash
 docker compose up -d postgres redis qdrant elasticsearch
+# Optional local Ollama container:
+# docker compose --profile local-ai up -d ollama
 ```
 
 ### 4. Run database migrations
 
 ```bash
-pnpm --filter @gitpulse/db exec prisma migrate dev
+pnpm --filter @gitpulse/db prisma:migrate
 ```
 
-### 5. Start API and workers
+### 5. Start API, workers, and web UI
 
 ```bash
 pnpm dev
@@ -263,32 +273,38 @@ Once the services are healthy, open [http://localhost:3000](http://localhost:300
 
 ## API reference
 
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | `/api/v1/repos` | Add a repository for indexing |
-| GET | `/api/v1/repos` | List all repositories |
-| GET | `/api/v1/repos/:id` | Repository details + stats |
-| POST | `/api/v1/repos/:id/sync` | Trigger incremental sync |
-| POST | `/api/v1/search` | Semantic code search |
-| GET | `/api/v1/repos/:id/architecture` | Dependency graph + metrics |
-| GET | `/api/v1/repos/:id/prs` | PR list with risk scores |
-| GET | `/api/v1/repos/:id/prs/:prId/intelligence` | Full PR analysis |
-| GET | `/api/v1/repos/:id/contributors` | Contributor analytics |
-| GET | `/api/v1/repos/:id/bus-factor` | Bus factor by directory |
-| GET | `/metrics` | Prometheus metrics endpoint |
-| POST | `/webhooks/github` | GitHub webhook receiver |
+| Method | Endpoint                                         | Description                                                     |
+| ------ | ------------------------------------------------ | --------------------------------------------------------------- |
+| GET    | `/health`                                        | Process health check                                            |
+| GET    | `/metrics`                                       | Prometheus metrics exposition                                   |
+| GET    | `/openapi.json`                                  | Live Fastify-generated OpenAPI JSON                             |
+| POST   | `/api/v1/repos`                                  | Add a repository for indexing                                   |
+| GET    | `/api/v1/repos`                                  | List all repositories with counts                               |
+| GET    | `/api/v1/repos/:id`                              | Repository details + stats                                      |
+| POST   | `/api/v1/repos/:id/sync`                         | Trigger incremental sync                                        |
+| POST   | `/api/v1/search`                                 | Semantic / BM25 / hybrid code search                            |
+| GET    | `/api/v1/repos/:id/architecture`                 | Dependency + call graph, cycles, coupling, dead-code candidates |
+| GET    | `/api/v1/repos/:id/prs`                          | PR list ordered by risk score                                   |
+| GET    | `/api/v1/repos/:id/prs/:prId/intelligence`       | Full PR analysis                                                |
+| GET    | `/api/v1/repos/:id/contributors`                 | Contributor analytics                                           |
+| GET    | `/api/v1/repos/:id/bus-factor`                   | Bus factor by directory                                         |
+| GET    | `/api/v1/repos/:id/contributors/:login/activity` | 12-week commit trend                                            |
+| POST   | `/webhooks/github`                               | GitHub webhook receiver (HMAC-SHA256 verified)                  |
 
 ---
 
-## Testing and evaluation
+## Testing, linting, and evaluation
 
-Run the unit tests with:
+Run linting, typechecking, and tests:
 
 ```bash
+pnpm lint
+pnpm typecheck
 pnpm test
+pnpm build
 ```
 
-The test suite covers TAR archive parsing, dependency cycle detection, AST-aware chunking, and contributor bus-factor calculations.
+The Vitest suite covers Fastify HTTP validation/routes, TAR stream extraction, ESM/TS/Python/Go AST parsing, dependency/coupling/dead-code graph computation, AST-aware chunking, RRF + reranking, PR intelligence, contributor bus-factor calculations, and Prometheus metric parsing.
 
 ### Retrieval evaluation
 
@@ -306,9 +322,11 @@ A visual metrics dashboard is available in the web app at `/metrics`. Prometheus
 - `gitpulse_ingestion_jobs_total`: ingestion job count by status
 - `gitpulse_ingestion_duration_seconds`: ingestion duration histogram
 - `gitpulse_search_latency_seconds`: search latency by strategy
+- `gitpulse_search_requests_total`: search request count by strategy
 - `gitpulse_cache_hits_total` / `gitpulse_cache_misses_total`
 - `gitpulse_queue_depth`: live queue depth per queue
 - `gitpulse_worker_job_duration_seconds`: worker job duration by queue
+- `gitpulse_embedding_batches_total`: embedding API batches processed
 
 ---
 
@@ -318,7 +336,7 @@ A visual metrics dashboard is available in the web app at `/metrics`. Prometheus
 - [Ingestion flow](docs/ingestion-flow.md): sequence diagram from repository creation to indexing
 - [Retrieval pipeline](docs/retrieval-pipeline.md): chunking, RRF fusion, and reranking
 - [Benchmarks](docs/benchmarks.md): evaluation methodology and results
-- [OpenAPI specification](docs/openapi.yaml): machine-readable HTTP API contract
+- [OpenAPI specification](docs/openapi.yaml): HTTP API contract
 - [Design decisions](docs/design-decisions.md): engineering tradeoffs and rationale
 - [Contributing](CONTRIBUTING.md): local workflow and change guidelines
 
@@ -327,5 +345,3 @@ A visual metrics dashboard is available in the web app at `/metrics`. Prometheus
 ## License
 
 MIT
-
----

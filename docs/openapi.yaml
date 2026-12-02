@@ -36,6 +36,13 @@ paths:
           content:
             text/plain:
               schema: { type: string }
+  /openapi.json:
+    get:
+      tags: [Operations]
+      summary: Return Fastify-generated OpenAPI JSON
+      responses:
+        "200":
+          description: OpenAPI 3 specification
   /api/v1/repos:
     get:
       tags: [Repositories]
@@ -129,18 +136,22 @@ paths:
       summary: Build the repository dependency graph and architecture metrics
       responses:
         "200":
-          description: Dependency graph
+          description: Dependency graph and coupling metrics
           content:
             application/json:
               schema:
                 type: object
-                required: [nodes, edges, circularDependencies, unusedFiles, stats]
+                required: [nodes, edges, circularDependencies, overCoupledModules, couplingScores, unusedFiles, deadCodeCandidates, stats]
                 properties:
                   nodes: { type: array, items: { type: object } }
                   edges: { type: array, items: { type: object } }
                   circularDependencies: { type: array, items: { type: array } }
+                  overCoupledModules: { type: array, items: { type: object } }
+                  couplingScores: { type: array, items: { type: object } }
                   unusedFiles: { type: array, items: { type: string } }
+                  deadCodeCandidates: { type: array, items: { type: object } }
                   stats: { type: object }
+        "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/repos/{repoId}/prs:
     parameters:
       - $ref: "#/components/parameters/RepoId"
@@ -165,6 +176,7 @@ paths:
                   page: { type: integer }
                   limit: { type: integer }
                   items: { type: array, items: { $ref: "#/components/schemas/PullRequest" } }
+        "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/repos/{repoId}/prs/{prId}/intelligence:
     parameters:
       - $ref: "#/components/parameters/RepoId"
@@ -201,6 +213,7 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Contributor" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /api/v1/repos/{repoId}/bus-factor:
     parameters:
       - $ref: "#/components/parameters/RepoId"
@@ -242,6 +255,7 @@ paths:
                   properties:
                     week: { type: string, examples: [2026-W33] }
                     commits: { type: integer, minimum: 0 }
+        "404": { $ref: "#/components/responses/NotFound" }
   /webhooks/github:
     post:
       tags: [Operations]
@@ -310,6 +324,7 @@ components:
         prCount: { type: integer }
         issueCount: { type: integer }
         fileCount: { type: integer }
+        latestIngestionJob: { type: [object, "null"], additionalProperties: true }
     SearchRequest:
       type: object
       required: [query, repoId]

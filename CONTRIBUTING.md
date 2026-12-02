@@ -6,7 +6,7 @@ Thanks for helping improve GitPulse. Bug reports, documentation fixes, and focus
 
 Requirements:
 
-- Node.js 20 (run `nvm use` if you use nvm)
+- Node.js 24 (run `nvm use` if you use nvm)
 - pnpm 9.15.4
 - Docker with Compose
 
@@ -14,11 +14,11 @@ Requirements:
 pnpm install
 cp .env.example .env
 docker compose up -d postgres redis qdrant elasticsearch
-pnpm --filter @gitpulse/db exec prisma db push
+pnpm --filter @gitpulse/db prisma:migrate
 pnpm dev
 ```
 
-API keys are optional for code-only ingestion and BM25 search. Vector search requires `OPENAI_API_KEY`; GitHub analytics requires `GITHUB_TOKEN`; cross-encoder reranking requires `HUGGINGFACE_API_KEY`. Never commit `.env` or credentials.
+API keys are optional for code-only ingestion and BM25 search. Vector search supports `GEMINI_API_KEY`, local `OLLAMA_BASE_URL`, or `OPENAI_API_KEY`; GitHub analytics requires `GITHUB_TOKEN`; hybrid reranking runs locally via `@huggingface/transformers` by default (`RERANKER_PROVIDER=local`). Never commit `.env` or credentials.
 
 ## Before opening a pull request
 
