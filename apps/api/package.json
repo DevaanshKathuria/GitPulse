@@ -7,27 +7,30 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch --exclude \"../../packages/**/dist/**\" --exclude \"../../node_modules/**\" src/index.ts",
-    "lint": "tsc -p tsconfig.json --noEmit",
+    "dev:worker": "tsx watch --exclude \"../../packages/**/dist/**\" --exclude \"../../node_modules/**\" src/worker.ts",
     "start": "node dist/index.js",
+    "start:worker": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@fastify/cors": "^11.4.3",
+    "@fastify/rate-limit": "^11.3.0",
+    "@fastify/swagger": "^9.9.5",
     "@gitpulse/db": "workspace:*",
     "@gitpulse/ingestion": "workspace:*",
     "@gitpulse/parser": "workspace:*",
     "@gitpulse/queue": "workspace:*",
     "@gitpulse/retrieval": "workspace:*",
-    "dotenv": "^16.6.1",
-    "express": "^4.22.2",
-    "ioredis": "^5.11.1",
-    "openai": "^6.49.0",
-    "pino": "^9.14.0",
-    "prom-client": "^15.1.3",
-    "zod": "^3.25.76"
+    "@gitpulse/shared": "workspace:*",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.8",
+    "fastify-raw-body": "^6.0.3",
+    "fastify-type-provider-zod": "^7.0.0",
+    "openai": "^7.68.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/express": "^5.0.6",
-    "@types/node": "^22.20.1",
-    "tsx": "^4.23.13"
+    "@types/node": "^24.19.4",
+    "tsx": "^4.23.15"
   }
 }
