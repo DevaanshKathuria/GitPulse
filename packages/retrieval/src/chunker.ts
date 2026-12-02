@@ -1,4 +1,5 @@
 import type { ASTNode } from "@gitpulse/db";
+import { isAstLanguage } from "@gitpulse/shared";
 import type { Chunk } from "./types.js";
 
 const largeChunkTokenLimit = 1500;
@@ -8,30 +9,20 @@ const fallbackWindowTokens = 512;
 const fallbackWindowOverlapTokens = 128;
 const charsPerToken = 4;
 const minChunkChars = 20;
-const supportedLanguages = new Set([
-  "typescript",
-  "javascript",
-  "python",
-  "go",
-  "java",
-  "ruby",
-  "rust"
-]);
 
 const estimateTokens = (content: string): number => {
   return Math.ceil(content.length / charsPerToken);
 };
 
-const sliceLines = (
-  content: string,
-  startLine: number | null,
-  endLine: number | null
-): string => {
+const sliceLines = (content: string, startLine: number | null, endLine: number | null): string => {
   if (startLine === null || endLine === null) {
     return "";
   }
 
-  return content.split(/\r?\n/).slice(startLine - 1, endLine).join("\n");
+  return content
+    .split(/\r?\n/)
+    .slice(startLine - 1, endLine)
+    .join("\n");
 };
 
 const chunkIntoWindows = (
@@ -67,11 +58,9 @@ export class CodeChunker {
     astNodes: ASTNode[]
   ): Chunk[] {
     const chunks: Chunk[] = [];
-    const astChunks = astNodes.filter(
-      (node) => node.type === "function" || node.type === "class"
-    );
+    const astChunks = astNodes.filter((node) => node.type === "function" || node.type === "class");
 
-    if (astChunks.length > 0 && supportedLanguages.has(language)) {
+    if (astChunks.length > 0 && isAstLanguage(language)) {
       for (const node of astChunks) {
         const nodeContent = sliceLines(content, node.startLine, node.endLine);
         if (nodeContent.trim().length < minChunkChars) {

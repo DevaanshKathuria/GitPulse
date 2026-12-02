@@ -1,14 +1,12 @@
-import { prisma, type ASTNode } from "@gitpulse/db";
-import pino from "pino";
+import { type ASTNode, prisma } from "@gitpulse/db";
+import { CacheKeys, cache, createLogger, errorMessage, stablePointId } from "@gitpulse/shared";
 import { CodeChunker } from "./chunker.js";
 import { Embedder } from "./embedder.js";
-import { stablePointId } from "./hash.js";
-import { KeywordStore, type IndexedChunk } from "./keyword-store.js";
-import { getRedis } from "./redis.js";
-import { VectorStore, type VectorPoint } from "./vector-store.js";
+import { type IndexedChunk, KeywordStore } from "./keyword-store.js";
 import type { Chunk, EmbeddedChunk } from "./types.js";
+import { type VectorPoint, VectorStore } from "./vector-store.js";
 
-const logger = pino({ name: "gitpulse-retrieval" });
+const logger = createLogger("gitpulse-retrieval");
 
 export interface IndexableCodeFile {
   id: string;
@@ -40,19 +38,57 @@ interface EmbedderLike {
 
 interface VectorStoreLike {
   upsert(points: VectorPoint[]): Promise<void>;
+  deleteByFileIds?(fileIds: string[]): Promise<void>;
 }
 
 interface KeywordStoreLike {
   index(chunks: IndexedChunk[]): Promise<void>;
+  deleteByFileIds?(fileIds: string[]): Promise<void>;
 }
 
 export interface ChunkPersistence {
-  replaceFileChunks(
-    repoId: string,
-    fileId: string,
-    chunks: PersistedChunk[]
-  ): Promise<void>;
+  replaceFileChunks(repoId: string, fileId: string, chunks: PersistedChunk[]): Promise<void>;
 }
+
+export const finalizeRepositoryIfDone = async (repoId: string): Promise<void> => {
+  const [remainingPending, failedCount] = await Promise.all([
+    prisma.codeFile.count({
+      where: { repoId, indexStatus: "pending" }
+    }),
+    prisma.codeFile.count({
+      where: { repoId, indexStatus: "failed" }
+    })
+  ]);
+
+  if (remainingPending > 0) {
+    return;
+  }
+
+  const completedAt = new Date();
+  await prisma.$transaction([
+    prisma.repository.update({
+      where: { id: repoId },
+      data: { status: "ready" }
+    }),
+    prisma.ingestionJob.updateMany({
+      where: { repoId, status: "running" },
+      data: {
+        status: "completed",
+        completedAt,
+        metadata: {
+          stage: "completed",
+          failedFileCount: failedCount
+        }
+      }
+    })
+  ]);
+
+  await Promise.all([
+    cache.invalidate(CacheKeys.repoStats(repoId)),
+    cache.invalidate(CacheKeys.architecture(repoId)),
+    cache.invalidatePattern("gitpulse:search:*")
+  ]);
+};
 
 class PrismaChunkPersistence implements ChunkPersistence {
   public async replaceFileChunks(
@@ -86,56 +122,20 @@ class PrismaChunkPersistence implements ChunkPersistence {
       prisma.embeddingChunk.deleteMany({
         where: {
           fileId,
-          chunkIndex: {
-            gte: chunks.length
-          }
+          chunkIndex: { gte: chunks.length }
         }
       }),
       prisma.codeFile.update({
         where: { id: fileId },
-        data: { indexedAt: new Date() }
+        data: {
+          indexedAt: new Date(),
+          indexStatus: "indexed",
+          indexError: null
+        }
       })
     ]);
 
-    const remainingFiles = await prisma.codeFile.count({
-      where: {
-        repoId,
-        indexedAt: null
-      }
-    });
-
-    if (remainingFiles === 0) {
-      const completedAt = new Date();
-      await prisma.$transaction([
-        prisma.repository.update({
-          where: { id: repoId },
-          data: { status: "ready" }
-        }),
-        prisma.ingestionJob.updateMany({
-          where: {
-            repoId,
-            status: "running"
-          },
-          data: {
-            status: "completed",
-            completedAt
-          }
-        })
-      ]);
-
-      try {
-        const cacheKey = `gitpulse:stats:${repoId}`;
-        await getRedis().del(cacheKey, `${cacheKey}:stale`);
-      } catch (error: unknown) {
-        logger.warn(
-          {
-            repoId,
-            error: error instanceof Error ? error.message : "unknown cache error"
-          },
-          "repository status cache invalidation failed"
-        );
-      }
-    }
+    await finalizeRepositoryIfDone(repoId);
   }
 }
 
@@ -148,10 +148,7 @@ export class CodeIndexer {
     private readonly persistence: ChunkPersistence = new PrismaChunkPersistence()
   ) {}
 
-  public async indexFile(
-    repoId: string,
-    codeFile: IndexableCodeFile
-  ): Promise<void> {
+  public async indexFile(repoId: string, codeFile: IndexableCodeFile): Promise<void> {
     const chunks = this.chunker.chunk(
       codeFile.id,
       codeFile.path,
@@ -160,13 +157,9 @@ export class CodeIndexer {
       codeFile.astNodes
     );
     const embeddedChunks = await this.embedder.embedChunks(chunks);
-    const embeddings = new Map(
-      embeddedChunks.map((chunk) => [chunk.chunkIndex, chunk.embedding])
-    );
+    const embeddings = new Map(embeddedChunks.map((chunk) => [chunk.chunkIndex, chunk.embedding]));
     const indexedChunks = chunks.map((chunk) => {
-      const id = stablePointId(
-        `${repoId}:${chunk.fileId}:${chunk.chunkIndex}:${chunk.content}`
-      );
+      const id = stablePointId(`${repoId}:${chunk.fileId}:${chunk.chunkIndex}:${chunk.content}`);
       return {
         id,
         chunk,
@@ -183,21 +176,21 @@ export class CodeIndexer {
     );
 
     const vectorPoints = indexedChunks
-      .filter(
-        (item): item is typeof item & { embedding: number[] } =>
-          item.embedding !== null
-      )
-      .map(({ id, chunk, embedding }) => ({
-        id,
-        vector: embedding,
-        payload: {
-          ...chunk.metadata,
-          fileId: chunk.fileId,
-          repoId,
-          chunkIndex: chunk.chunkIndex,
-          chunkContent: chunk.content
-        }
-      } satisfies VectorPoint));
+      .filter((item): item is typeof item & { embedding: number[] } => item.embedding !== null)
+      .map(
+        ({ id, chunk, embedding }) =>
+          ({
+            id,
+            vector: embedding,
+            payload: {
+              ...chunk.metadata,
+              fileId: chunk.fileId,
+              repoId,
+              chunkIndex: chunk.chunkIndex,
+              chunkContent: chunk.content
+            }
+          }) satisfies VectorPoint
+      );
 
     if (vectorPoints.length > 0) {
       await this.vectorStore.upsert(vectorPoints);
@@ -221,5 +214,20 @@ export class CodeIndexer {
       },
       `Indexed ${codeFile.path}: ${indexedChunks.length} searchable chunks`
     );
+  }
+
+  public async deleteFiles(fileIds: string[]): Promise<void> {
+    if (fileIds.length === 0) {
+      return;
+    }
+
+    await Promise.all([
+      this.keywordStore.deleteByFileIds?.(fileIds).catch((error: unknown) => {
+        logger.warn({ error: errorMessage(error) }, "failed to delete chunks from keyword store");
+      }),
+      this.vectorStore.deleteByFileIds?.(fileIds).catch((error: unknown) => {
+        logger.warn({ error: errorMessage(error) }, "failed to delete chunks from vector store");
+      })
+    ]);
   }
 }

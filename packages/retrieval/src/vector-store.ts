@@ -1,12 +1,8 @@
+import { createOnce } from "@gitpulse/shared";
 import { QdrantClient, type Schemas } from "@qdrant/js-client-rest";
 import type { ChunkPayload, StoreFilters } from "./types.js";
 
 const collectionName = "code-chunks";
-const configuredVectorSize = Number(process.env.EMBEDDING_DIMENSIONS ?? "1536");
-const vectorSize =
-  Number.isInteger(configuredVectorSize) && configuredVectorSize > 0
-    ? configuredVectorSize
-    : 1536;
 
 export interface VectorPoint {
   id: string;
@@ -20,49 +16,48 @@ export interface VectorSearchResult {
   payload: ChunkPayload;
 }
 
-const qdrantUrl = process.env.QDRANT_URL ?? "http://localhost:6333";
+const resolveVectorSize = (): number => {
+  const configured = Number(process.env.EMBEDDING_DIMENSIONS ?? "1536");
+  return Number.isInteger(configured) && configured > 0 ? configured : 1536;
+};
 
-const payloadValue = (
-  value: string
-): { match: { value: string } } => ({
+const payloadValue = (value: string): { match: { value: string } } => ({
   match: { value }
 });
 
 export class VectorStore {
   private readonly client: QdrantClient;
-  private initialized = false;
-  private initialization: Promise<void> | null = null;
+  private readonly vectorSize: number;
+  private readonly ensureInitialized: () => Promise<void>;
 
-  public constructor(url = qdrantUrl) {
+  public constructor(
+    url = process.env.QDRANT_URL ?? "http://localhost:6333",
+    vectorSize = resolveVectorSize()
+  ) {
     this.client = new QdrantClient({ url });
-  }
-
-  public async initialize(): Promise<void> {
-    if (this.initialized) {
-      return;
-    }
-
-    this.initialization ??= (async () => {
+    this.vectorSize = vectorSize;
+    this.ensureInitialized = createOnce(async () => {
       const exists = await this.client.collectionExists(collectionName);
       if (!exists.exists) {
         await this.client.createCollection(collectionName, {
           vectors: {
-            size: vectorSize,
+            size: this.vectorSize,
             distance: "Cosine"
           }
         });
       }
-    })();
+    });
+  }
 
-    try {
-      await this.initialization;
-      this.initialized = true;
-    } finally {
-      this.initialization = null;
-    }
+  public async initialize(): Promise<void> {
+    await this.ensureInitialized();
   }
 
   public async upsert(points: VectorPoint[]): Promise<void> {
+    if (points.length === 0) {
+      return;
+    }
+
     await this.initialize();
     await this.client.upsert(collectionName, {
       wait: true,
@@ -71,6 +66,25 @@ export class VectorStore {
         vector: point.vector,
         payload: point.payload as unknown as Record<string, unknown>
       }))
+    });
+  }
+
+  public async deleteByFileIds(fileIds: string[]): Promise<void> {
+    if (fileIds.length === 0) {
+      return;
+    }
+
+    await this.initialize();
+    await this.client.delete(collectionName, {
+      wait: true,
+      filter: {
+        must: [
+          {
+            key: "fileId",
+            match: { any: fileIds }
+          }
+        ]
+      }
     });
   }
 
@@ -92,14 +106,14 @@ export class VectorStore {
       must.push({ key: "filePath", match: { text: filters.filePattern } });
     }
 
-    const response = await this.client.search(collectionName, {
-      vector: queryVector,
+    const response = await this.client.query(collectionName, {
+      query: queryVector,
       limit: topK,
       with_payload: true,
       filter: must.length > 0 ? { must } : undefined
     });
 
-    return response
+    return response.points
       .filter((point) => typeof point.id === "string" && point.payload !== null)
       .map((point) => ({
         id: String(point.id),

@@ -1,11 +1,8 @@
 import { prisma } from "@gitpulse/db";
-import {
-  QUEUES,
-  WorkerBase,
-  type EmbeddingJob
-} from "@gitpulse/queue";
-import { type Job } from "bullmq";
-import { CodeIndexer } from "./code-indexer.js";
+import { type EmbeddingJob, QUEUES, WorkerBase } from "@gitpulse/queue";
+import { errorMessage } from "@gitpulse/shared";
+import type { Job } from "bullmq";
+import { CodeIndexer, finalizeRepositoryIfDone } from "./code-indexer.js";
 
 export class EmbeddingWorker extends WorkerBase<EmbeddingJob> {
   private readonly codeIndexer: CodeIndexer;
@@ -31,5 +28,17 @@ export class EmbeddingWorker extends WorkerBase<EmbeddingJob> {
       ...codeFile,
       content: codeFile.content
     });
+  }
+
+  protected override async onPermanentFailure(job: Job<EmbeddingJob>, error: Error): Promise<void> {
+    await prisma.codeFile.updateMany({
+      where: { id: job.data.fileId },
+      data: {
+        indexStatus: "failed",
+        indexError: errorMessage(error)
+      }
+    });
+
+    await finalizeRepositoryIfDone(job.data.repoId);
   }
 }

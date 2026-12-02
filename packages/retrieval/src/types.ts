@@ -1,3 +1,7 @@
+import type { RetrievalFilters, StoreFilters } from "@gitpulse/shared";
+
+export type { RetrievalFilters, StoreFilters };
+
 export interface Chunk {
   fileId: string;
   chunkIndex: number;
@@ -27,15 +31,6 @@ export interface SearchResult {
   startLine?: number;
   endLine?: number;
   strategy: string;
-}
-
-export interface RetrievalFilters {
-  language?: string;
-  filePattern?: string;
-}
-
-export interface StoreFilters extends RetrievalFilters {
-  repoId?: string;
 }
 
 export type ChunkPayload = Chunk["metadata"] & {

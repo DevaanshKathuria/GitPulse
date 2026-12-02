@@ -1,9 +1,8 @@
 import { Client } from "@elastic/elasticsearch";
-import type { Chunk } from "./types.js";
+import { createOnce } from "@gitpulse/shared";
+import type { Chunk, StoreFilters } from "./types.js";
 
 const indexName = "code-chunks";
-const elasticsearchUrl =
-  process.env.ELASTICSEARCH_URL ?? "http://localhost:9200";
 
 export interface IndexedChunk extends Chunk {
   id: string;
@@ -29,46 +28,63 @@ interface KeywordDocument {
   type: "function" | "class" | "window";
 }
 
+export const toElasticsearchWildcard = (filePattern: string): string => {
+  const trimmed = filePattern.trim();
+  if (trimmed.includes("*") || trimmed.includes("?")) {
+    return trimmed;
+  }
+  return `*${trimmed}*`;
+};
+
 export class KeywordStore {
   private readonly client: Client;
-  private initialized = false;
-  private initialization: Promise<void> | null = null;
+  private readonly ensureInitialized: () => Promise<void>;
 
-  public constructor(node = elasticsearchUrl) {
+  public constructor(node = process.env.ELASTICSEARCH_URL ?? "http://localhost:9200") {
     this.client = new Client({ node, requestTimeout: 10_000 });
-  }
-
-  public async initialize(): Promise<void> {
-    if (this.initialized) {
-      return;
-    }
-
-    this.initialization ??= (async () => {
+    this.ensureInitialized = createOnce(async () => {
       const exists = await this.client.indices.exists({ index: indexName });
       if (!exists) {
         await this.client.indices.create({
           index: indexName,
+          settings: {
+            analysis: {
+              filter: {
+                code_word_delimiter: {
+                  type: "word_delimiter_graph",
+                  split_on_case_change: true,
+                  split_on_numerics: true,
+                  preserve_original: true,
+                  catenate_words: true
+                }
+              },
+              analyzer: {
+                code_analyzer: {
+                  type: "custom",
+                  tokenizer: "standard",
+                  filter: ["code_word_delimiter", "lowercase"]
+                }
+              }
+            }
+          },
           mappings: {
             properties: {
               fileId: { type: "keyword" },
               repoId: { type: "keyword" },
               chunkIndex: { type: "integer" },
-              content: { type: "text", analyzer: "english" },
+              content: { type: "text", analyzer: "code_analyzer" },
               filePath: { type: "keyword" },
               language: { type: "keyword" },
-              functionName: { type: "keyword" }
+              functionName: { type: "text", analyzer: "code_analyzer" }
             }
           }
         });
       }
-    })();
+    });
+  }
 
-    try {
-      await this.initialization;
-      this.initialized = true;
-    } finally {
-      this.initialization = null;
-    }
+  public async initialize(): Promise<void> {
+    await this.ensureInitialized();
   }
 
   public async index(chunks: IndexedChunk[]): Promise<void> {
@@ -96,21 +112,45 @@ export class KeywordStore {
     await this.client.bulk({ operations, refresh: true });
   }
 
+  public async deleteByFileIds(fileIds: string[]): Promise<void> {
+    if (fileIds.length === 0) {
+      return;
+    }
+
+    await this.initialize();
+    await this.client.deleteByQuery({
+      index: indexName,
+      refresh: true,
+      query: {
+        terms: { fileId: fileIds }
+      }
+    });
+  }
+
   public async search(
     query: string,
-    filters: { repoId?: string; language?: string },
+    filters: StoreFilters,
     topK: number
   ): Promise<KeywordSearchResult[]> {
     await this.initialize();
 
-    const filter = [
-      ...(filters.repoId !== undefined
-        ? [{ term: { repoId: filters.repoId } }]
-        : []),
-      ...(filters.language !== undefined
-        ? [{ term: { language: filters.language } }]
-        : [])
-    ];
+    const filter: Array<Record<string, unknown>> = [];
+    if (filters.repoId !== undefined) {
+      filter.push({ term: { repoId: filters.repoId } });
+    }
+    if (filters.language !== undefined) {
+      filter.push({ term: { language: filters.language } });
+    }
+    if (filters.filePattern !== undefined && filters.filePattern.trim().length > 0) {
+      filter.push({
+        wildcard: {
+          filePath: {
+            value: toElasticsearchWildcard(filters.filePattern),
+            case_insensitive: true
+          }
+        }
+      });
+    }
 
     const response = await this.client.search<KeywordDocument>({
       index: indexName,
@@ -121,7 +161,7 @@ export class KeywordStore {
             {
               multi_match: {
                 query,
-                fields: ["content"]
+                fields: ["content", "functionName^2"]
               }
             }
           ],
