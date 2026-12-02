@@ -48,14 +48,37 @@ export interface SearchResponse {
 }
 
 export interface ArchitectureGraph {
-  nodes: Array<{ id: string; path: string; functionCount: number; importCount: number }>;
+  nodes: Array<{
+    id: string;
+    path: string;
+    functionCount: number;
+    importCount: number;
+    dependentCount: number;
+    couplingScore: number;
+  }>;
   edges: Array<{ from: string; to: string; type: string }>;
   circularDependencies: string[][];
+  overCoupledModules: Array<{
+    path: string;
+    dependentCount: number;
+    couplingScore: number;
+  }>;
+  couplingScores: Array<{
+    path: string;
+    fanIn: number;
+    fanOut: number;
+    score: number;
+  }>;
   unusedFiles: string[];
+  deadCodeCandidates: Array<{
+    filePath: string;
+    exportedSymbols: string[];
+  }>;
   stats: {
     totalFiles: number;
     totalEdges: number;
     circularCount: number;
+    overCoupledCount: number;
     unusedCount: number;
   };
 }
@@ -79,6 +102,7 @@ export interface PullRequestIntelligence {
   status: string;
   summary: string | null;
   riskScore: number | null;
+  breakingChanges?: unknown[];
   metadata: unknown;
 }
 
@@ -96,6 +120,11 @@ export interface Contributor {
   ownedFilesCount: number;
 }
 
+export interface ActivityTrend {
+  week: string;
+  commits: number;
+}
+
 export interface BusFactor {
   overall: number;
   byDirectory: Record<string, { busFactor: number; owners: string[] }>;
@@ -106,19 +135,16 @@ export interface BusFactor {
   }>;
 }
 
-const baseUrl = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(
-  /\/$/,
-  ""
-);
+const baseUrl = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 
-const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
+async function fetchApi<T>(path: string, init?: RequestInit, asText = false): Promise<T> {
   let response: Response;
 
   try {
     response = await fetch(`${baseUrl}${path}`, {
       ...init,
       headers: {
-        "content-type": "application/json",
+        ...(init?.body !== undefined ? { "content-type": "application/json" } : {}),
         ...init?.headers
       },
       cache: "no-store"
@@ -138,43 +164,33 @@ const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
         message = body.error;
       }
     } catch {
-      // The status is still useful when an upstream response is not JSON.
+      // Preserve HTTP status message for non-JSON responses.
     }
 
     throw new Error(message);
   }
 
+  if (asText) {
+    return (await response.text()) as unknown as T;
+  }
+
   return (await response.json()) as T;
-};
-
-const requestText = async (path: string): Promise<string> => {
-  let response: Response;
-
-  try {
-    response = await fetch(`${baseUrl}${path}`, { cache: "no-store" });
-  } catch {
-    throw new Error(
-      "Unable to reach the GitPulse API. Check that it is running and allows connections from this page."
-    );
-  }
-
-  if (!response.ok) {
-    throw new Error(`API request failed (${response.status}).`);
-  }
-
-  return response.text();
-};
+}
 
 export const rawMetricsUrl = `${baseUrl}/metrics`;
 
 export const api = {
-  metrics: () => requestText("/metrics"),
-  listRepos: () => request<Repository[]>("/api/v1/repos"),
-  getRepo: (repoId: string) => request<Repository>(`/api/v1/repos/${repoId}`),
+  metrics: () => fetchApi<string>("/metrics", undefined, true),
+  listRepos: () => fetchApi<Repository[]>("/api/v1/repos"),
+  getRepo: (repoId: string) => fetchApi<Repository>(`/api/v1/repos/${repoId}`),
   createRepo: (githubUrl: string) =>
-    request<{ id: string }>("/api/v1/repos", {
+    fetchApi<{ id: string }>("/api/v1/repos", {
       method: "POST",
       body: JSON.stringify({ githubUrl })
+    }),
+  syncRepo: (repoId: string) =>
+    fetchApi<{ status: string }>(`/api/v1/repos/${repoId}/sync`, {
+      method: "POST"
     }),
   search: (input: {
     query: string;
@@ -183,22 +199,22 @@ export const api = {
     filters?: { language?: string; filePattern?: string };
     topK?: number;
   }) =>
-    request<SearchResponse>("/api/v1/search", {
+    fetchApi<SearchResponse>("/api/v1/search", {
       method: "POST",
       body: JSON.stringify(input)
     }),
   architecture: (repoId: string) =>
-    request<ArchitectureGraph>(`/api/v1/repos/${repoId}/architecture`),
-  pullRequests: (repoId: string) =>
-    request<PullRequestList>(`/api/v1/repos/${repoId}/prs`),
+    fetchApi<ArchitectureGraph>(`/api/v1/repos/${repoId}/architecture`),
+  pullRequests: (repoId: string) => fetchApi<PullRequestList>(`/api/v1/repos/${repoId}/prs`),
   pullRequestIntelligence: (repoId: string, prId: string) =>
-    request<PullRequestIntelligence | { message: string; jobId?: string }>(
+    fetchApi<PullRequestIntelligence | { message: string; jobId?: string }>(
       `/api/v1/repos/${repoId}/prs/${prId}/intelligence`
     ),
-  contributors: (repoId: string) =>
-    request<Contributor[]>(`/api/v1/repos/${repoId}/contributors`),
+  contributors: (repoId: string) => fetchApi<Contributor[]>(`/api/v1/repos/${repoId}/contributors`),
+  contributorActivity: (repoId: string, login: string) =>
+    fetchApi<ActivityTrend[]>(
+      `/api/v1/repos/${repoId}/contributors/${encodeURIComponent(login)}/activity`
+    ),
   busFactor: (repoId: string) =>
-    request<BusFactor | { message: string; jobId?: string }>(
-      `/api/v1/repos/${repoId}/bus-factor`
-    )
+    fetchApi<BusFactor | { message: string; jobId?: string }>(`/api/v1/repos/${repoId}/bus-factor`)
 };

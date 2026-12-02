@@ -4,8 +4,7 @@ export interface PrometheusSample {
   value: number;
 }
 
-const samplePattern =
-  /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([^\s]+)(?:\s+\d+)?$/;
+const samplePattern = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([^\s]+)(?:\s+\d+)?$/;
 const labelPattern = /([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"])*)"/g;
 
 const parseLabels = (input: string | undefined): Record<string, string> => {
@@ -16,10 +15,7 @@ const parseLabels = (input: string | undefined): Record<string, string> => {
   const labels: Record<string, string> = {};
 
   for (const match of input.matchAll(labelPattern)) {
-    labels[match[1]] = match[2]
-      .replace(/\\n/g, "\n")
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, "\\");
+    labels[match[1]] = match[2].replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
   }
 
   return labels;
@@ -68,10 +64,7 @@ export const findMetric = (
   )?.value;
 };
 
-export const sumMetric = (
-  samples: PrometheusSample[],
-  name: string
-): number => {
+export const sumMetric = (samples: PrometheusSample[], name: string): number => {
   return samples
     .filter((sample) => sample.name === name && Number.isFinite(sample.value))
     .reduce((total, sample) => total + sample.value, 0);

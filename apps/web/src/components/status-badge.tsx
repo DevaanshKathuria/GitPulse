@@ -1,5 +1,5 @@
-import { Badge } from "./ui/badge";
 import type { RepoStatus } from "../lib/api";
+import { Badge } from "./ui/badge";
 
 export function StatusBadge({ status }: { status: RepoStatus }) {
   const tone =

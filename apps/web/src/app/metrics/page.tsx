@@ -8,9 +8,9 @@ import { Skeleton } from "../../components/ui/skeleton";
 import { api, rawMetricsUrl } from "../../lib/api";
 import {
   findMetric,
+  type PrometheusSample,
   parsePrometheusMetrics,
-  sumMetric,
-  type PrometheusSample
+  sumMetric
 } from "../../lib/prometheus";
 
 const formatDuration = (seconds: number | undefined): string => {
@@ -93,9 +93,7 @@ export default function MetricsPage() {
       setUpdatedAt(new Date());
       setError(null);
     } catch (caughtError: unknown) {
-      setError(
-        caughtError instanceof Error ? caughtError.message : "Unable to load metrics."
-      );
+      setError(caughtError instanceof Error ? caughtError.message : "Unable to load metrics.");
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -117,9 +115,10 @@ export default function MetricsPage() {
     const cacheMisses = sumMetric(samples, "gitpulse_cache_misses_total");
     const cacheRequests = cacheHits + cacheMisses;
 
+    const snapshotSeconds = (updatedAt?.getTime() ?? Date.now()) / 1000;
+
     return {
-      uptime:
-        processStartedAt === undefined ? undefined : Date.now() / 1000 - processStartedAt,
+      uptime: processStartedAt === undefined ? undefined : snapshotSeconds - processStartedAt,
       residentMemory: findMetric(samples, "process_resident_memory_bytes"),
       heapUsed,
       eventLoopP99: findMetric(samples, "nodejs_eventloop_lag_p99_seconds"),
@@ -139,8 +138,7 @@ export default function MetricsPage() {
     );
 
     return [...strategies].sort().map((strategy) => {
-      const requests =
-        findMetric(samples, "gitpulse_search_requests_total", { strategy }) ?? 0;
+      const requests = findMetric(samples, "gitpulse_search_requests_total", { strategy }) ?? 0;
       const latencySum =
         findMetric(samples, "gitpulse_search_latency_seconds_sum", { strategy }) ?? 0;
       const latencyCount =
@@ -222,9 +220,23 @@ export default function MetricsPage() {
         </div>
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <StatCard label="API uptime" value={formatDuration(summary.uptime)} detail="Since the API process started" />
-          <StatCard label="Resident memory" value={formatBytes(summary.residentMemory)} detail="Memory held by the API process" tone="emerald" />
-          <StatCard label="Heap used" value={formatBytes(summary.heapUsed)} detail="JavaScript heap currently in use" tone="violet" />
+          <StatCard
+            label="API uptime"
+            value={formatDuration(summary.uptime)}
+            detail="Since the API process started"
+          />
+          <StatCard
+            label="Resident memory"
+            value={formatBytes(summary.residentMemory)}
+            detail="Memory held by the API process"
+            tone="emerald"
+          />
+          <StatCard
+            label="Heap used"
+            value={formatBytes(summary.heapUsed)}
+            detail="JavaScript heap currently in use"
+            tone="violet"
+          />
           <StatCard
             label="Event loop p99"
             value={
@@ -249,7 +261,9 @@ export default function MetricsPage() {
           <ActivityItem
             label="Cache hit rate"
             value={
-              summary.cacheHitRate === undefined ? "No traffic" : `${summary.cacheHitRate.toFixed(1)}%`
+              summary.cacheHitRate === undefined
+                ? "No traffic"
+                : `${summary.cacheHitRate.toFixed(1)}%`
             }
           />
         </CardContent>
@@ -273,11 +287,16 @@ export default function MetricsPage() {
                   <span className="text-right">Mean latency</span>
                 </div>
                 {searchStrategies.map((item) => (
-                  <div key={item.strategy} className="grid grid-cols-3 border-t border-slate-800 px-4 py-3 text-sm">
+                  <div
+                    key={item.strategy}
+                    className="grid grid-cols-3 border-t border-slate-800 px-4 py-3 text-sm"
+                  >
                     <span className="font-medium capitalize text-slate-200">{item.strategy}</span>
                     <span className="text-right text-slate-300">{formatCount(item.requests)}</span>
                     <span className="text-right text-slate-300">
-                      {item.meanLatencyMs === undefined ? "—" : `${item.meanLatencyMs.toFixed(0)} ms`}
+                      {item.meanLatencyMs === undefined
+                        ? "—"
+                        : `${item.meanLatencyMs.toFixed(0)} ms`}
                     </span>
                   </div>
                 ))}
@@ -298,7 +317,10 @@ export default function MetricsPage() {
             ) : (
               <div className="space-y-3">
                 {queueDepths.map((item) => (
-                  <div key={item.queue} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3">
+                  <div
+                    key={item.queue}
+                    className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3"
+                  >
                     <div>
                       <p className="font-medium text-slate-200">{item.queue}</p>
                       <p className="text-xs text-slate-500">Waiting jobs</p>

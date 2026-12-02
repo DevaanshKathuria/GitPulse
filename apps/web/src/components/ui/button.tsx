@@ -14,11 +14,7 @@ const variants: Record<Variant, string> = {
   danger: "bg-red-500 text-white hover:bg-red-400"
 };
 
-export function Button({
-  className,
-  variant = "primary",
-  ...props
-}: ButtonProps) {
+export function Button({ className, variant = "primary", ...props }: ButtonProps) {
   return (
     <button
       className={cn(

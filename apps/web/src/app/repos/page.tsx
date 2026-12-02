@@ -1,18 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { type ChangeEvent, useEffect, useMemo, useState } from "react";
-import { api, type Repository } from "../../lib/api";
+import { type ChangeEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { StatusBadge } from "../../components/status-badge";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { Skeleton } from "../../components/ui/skeleton";
-
-const formatDate = (value: string | null | undefined): string => {
-  return value === null || value === undefined ? "Never" : new Date(value).toLocaleString();
-};
+import { api, type Repository } from "../../lib/api";
+import { formatDate } from "../../lib/ui-helpers";
 
 export default function ReposPage() {
   const [repos, setRepos] = useState<Repository[]>([]);
@@ -22,21 +19,18 @@ export default function ReposPage() {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const list = await api.listRepos();
-    const hydrated = await Promise.all(
-      list.map((repo) => api.getRepo(repo.id).catch(() => repo))
-    );
-    setRepos(hydrated);
+    setRepos(list);
     setLoading(false);
-  };
+  }, []);
 
   useEffect(() => {
     void load().catch(() => {
       setError("Unable to load repositories.");
       setLoading(false);
     });
-  }, []);
+  }, [load]);
 
   const hasActiveIngestion = useMemo(
     () => repos.some((repo) => repo.status === "indexing" || repo.status === "pending"),
@@ -49,10 +43,10 @@ export default function ReposPage() {
     }
 
     const interval = setInterval(() => {
-      void load();
+      void load().catch(() => undefined);
     }, 5000);
     return () => clearInterval(interval);
-  }, [hasActiveIngestion]);
+  }, [hasActiveIngestion, load]);
 
   const submit = async () => {
     setError(null);
@@ -105,36 +99,42 @@ export default function ReposPage() {
             <Card className="md:col-span-2 xl:col-span-3">
               <CardContent className="py-12 text-center">
                 <p className="font-medium text-slate-200">No repositories indexed yet</p>
-                <p className="mt-1 text-sm text-slate-500">Add a public GitHub repository to start exploring its code.</p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Add a public GitHub repository to start exploring its code.
+                </p>
               </CardContent>
             </Card>
-          ) : repos.map((repo) => (
-            <Link key={repo.id} href={`/repos/${repo.id}`}>
-              <Card className="h-full transition hover:border-sky-500/60">
-                <CardHeader className="flex flex-row items-start justify-between gap-3">
-                  <div>
-                    <CardTitle>{repo.owner}/{repo.name}</CardTitle>
-                    <p className="mt-1 break-all text-xs text-slate-500">{repo.githubUrl}</p>
-                  </div>
-                  <StatusBadge status={repo.status} />
-                </CardHeader>
-                <CardContent className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    <p className="text-slate-500">Commits</p>
-                    <p className="text-lg font-semibold">{repo.commitCount ?? "-"}</p>
-                  </div>
-                  <div>
-                    <p className="text-slate-500">Files</p>
-                    <p className="text-lg font-semibold">{repo.fileCount ?? "-"}</p>
-                  </div>
-                  <div className="col-span-2">
-                    <p className="text-slate-500">Last synced</p>
-                    <p className="text-slate-200">{formatDate(repo.lastSyncedAt)}</p>
-                  </div>
-                </CardContent>
-              </Card>
-            </Link>
-          ))}
+          ) : (
+            repos.map((repo) => (
+              <Link key={repo.id} href={`/repos/${repo.id}`}>
+                <Card className="h-full transition hover:border-sky-500/60">
+                  <CardHeader className="flex flex-row items-start justify-between gap-3">
+                    <div>
+                      <CardTitle>
+                        {repo.owner}/{repo.name}
+                      </CardTitle>
+                      <p className="mt-1 break-all text-xs text-slate-500">{repo.githubUrl}</p>
+                    </div>
+                    <StatusBadge status={repo.status} />
+                  </CardHeader>
+                  <CardContent className="grid grid-cols-2 gap-3 text-sm">
+                    <div>
+                      <p className="text-slate-500">Commits</p>
+                      <p className="text-lg font-semibold">{repo.commitCount ?? "-"}</p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Files</p>
+                      <p className="text-lg font-semibold">{repo.fileCount ?? "-"}</p>
+                    </div>
+                    <div className="col-span-2">
+                      <p className="text-slate-500">Last synced</p>
+                      <p className="text-slate-200">{formatDate(repo.lastSyncedAt)}</p>
+                    </div>
+                  </CardContent>
+                </Card>
+              </Link>
+            ))
+          )}
         </div>
       )}
 

@@ -1,6 +1,6 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import "reactflow/dist/style.css";
+import "@xyflow/react/dist/style.css";
 import "./globals.css";
 
 export const metadata = {
