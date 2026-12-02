@@ -1,9 +1,5 @@
-import { type Job } from "bullmq";
-import {
-  QUEUES,
-  WorkerBase,
-  type RepoIngestionJob
-} from "@gitpulse/queue";
+import { QUEUES, type RepoIngestionJob, WorkerBase } from "@gitpulse/queue";
+import type { Job } from "bullmq";
 import { IngestionService } from "./ingestion-service.js";
 
 export class IngestionWorker extends WorkerBase<RepoIngestionJob> {

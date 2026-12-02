@@ -1,64 +1,78 @@
-import { prisma } from "@gitpulse/db";
-import {
-  getPrAnalysisQueue,
-  getRepoIngestionQueue
-} from "@gitpulse/queue";
-import { Router, type Request, type Response, type Router as ExpressRouter } from "express";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { prisma } from "@gitpulse/db";
+import { getPrAnalysisQueue, getRepoIngestionQueue } from "@gitpulse/queue";
+import { parseGitHubUrl } from "@gitpulse/shared";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 
-interface RequestWithRawBody extends Request {
-  rawBody?: Buffer;
-}
-
-interface GitHubRepositoryPayload {
-  html_url?: string;
-}
-
-interface GitHubPullRequestPayload {
-  number?: number;
+interface RequestWithRawBody extends FastifyRequest {
+  rawBody?: Buffer | string;
 }
 
 interface GitHubWebhookPayload {
-  repository?: GitHubRepositoryPayload;
-  pull_request?: GitHubPullRequestPayload;
+  repository?: { html_url?: string };
+  pull_request?: {
+    number?: number;
+    title?: string;
+    body?: string | null;
+    state?: string;
+    user?: { login?: string };
+  };
   action?: string;
 }
 
-export const githubWebhookRouter: ExpressRouter = Router();
+const verifySignature = (rawBody: Buffer, secret: string, signature: string): boolean => {
+  const expected = `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+  const signatureBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
 
-githubWebhookRouter.post(
-  "/webhooks/github",
-  async (request: RequestWithRawBody, response: Response): Promise<void> => {
-    const payload = request.body as GitHubWebhookPayload;
-    const githubUrl = payload.repository?.html_url;
+  return (
+    signatureBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(signatureBuffer, expectedBuffer)
+  );
+};
 
-    if (githubUrl === undefined) {
-      response.status(400).json({ error: "Missing repository payload" });
-      return;
+export const githubWebhookPlugin: FastifyPluginAsync = async (fastify) => {
+  fastify.post("/webhooks/github", { config: { rawBody: true } }, async (request, reply) => {
+    const payload = (request.body ?? {}) as GitHubWebhookPayload;
+    const rawHtmlUrl = payload.repository?.html_url;
+
+    if (typeof rawHtmlUrl !== "string" || rawHtmlUrl.length === 0) {
+      return reply.status(400).send({ error: "Missing repository payload" });
+    }
+
+    let canonicalUrl = rawHtmlUrl;
+    try {
+      canonicalUrl = parseGitHubUrl(rawHtmlUrl).canonicalUrl;
+    } catch {
+      return reply.status(400).send({ error: "Invalid repository URL in payload" });
     }
 
     const repository = await prisma.repository.findUnique({
-      where: { githubUrl }
+      where: { githubUrl: canonicalUrl }
     });
 
     if (repository === null || repository.webhookSecret === null) {
-      response.status(401).json({ error: "Webhook secret not configured" });
-      return;
+      return reply.status(401).send({ error: "Webhook secret not configured" });
     }
 
-    const signature = request.header("x-hub-signature-256");
-    const rawBody = request.rawBody;
+    const signature = request.headers["x-hub-signature-256"];
+    const rawBodyValue = (request as RequestWithRawBody).rawBody;
+    const rawBody =
+      typeof rawBodyValue === "string"
+        ? Buffer.from(rawBodyValue)
+        : Buffer.isBuffer(rawBodyValue)
+          ? rawBodyValue
+          : undefined;
 
     if (
-      signature === undefined ||
+      typeof signature !== "string" ||
       rawBody === undefined ||
       !verifySignature(rawBody, repository.webhookSecret, signature)
     ) {
-      response.status(401).json({ error: "Invalid signature" });
-      return;
+      return reply.status(401).send({ error: "Invalid signature" });
     }
 
-    const event = request.header("x-github-event");
+    const event = request.headers["x-github-event"];
 
     if (event === "push") {
       await getRepoIngestionQueue().add("ingest-repo", {
@@ -70,34 +84,43 @@ githubWebhookRouter.post(
 
     if (
       event === "pull_request" &&
-      (payload.action === "opened" || payload.action === "synchronize") &&
+      (payload.action === "opened" ||
+        payload.action === "synchronize" ||
+        payload.action === "reopened") &&
       payload.pull_request?.number !== undefined
     ) {
-      await getPrAnalysisQueue().add("analyze-pr", {
-        repoId: repository.id,
-        prId: String(payload.pull_request.number),
-        prNumber: payload.pull_request.number
+      const prNumber = payload.pull_request.number;
+      const prRecord = await prisma.pullRequest.upsert({
+        where: { repoId_number: { repoId: repository.id, number: prNumber } },
+        create: {
+          repoId: repository.id,
+          number: prNumber,
+          title: payload.pull_request.title ?? `PR #${prNumber}`,
+          body: payload.pull_request.body ?? null,
+          author: payload.pull_request.user?.login ?? "unknown",
+          status: payload.pull_request.state ?? "open"
+        },
+        update: {
+          title: payload.pull_request.title ?? `PR #${prNumber}`,
+          body: payload.pull_request.body ?? null,
+          author: payload.pull_request.user?.login ?? "unknown",
+          status: payload.pull_request.state ?? "open",
+          summary: null,
+          riskScore: null
+        }
       });
+
+      await getPrAnalysisQueue().add(
+        "analyze-pr",
+        {
+          repoId: repository.id,
+          prId: prRecord.id,
+          prNumber: prRecord.number
+        },
+        { jobId: `pr-${repository.id}-${prRecord.number}` }
+      );
     }
 
-    response.status(200).json({ status: "accepted" });
-  }
-);
-
-const verifySignature = (
-  rawBody: Buffer,
-  secret: string,
-  signature: string
-): boolean => {
-  const expected = `sha256=${createHmac("sha256", secret)
-    .update(rawBody)
-    .digest("hex")}`;
-
-  const signatureBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expected);
-
-  return (
-    signatureBuffer.length === expectedBuffer.length &&
-    timingSafeEqual(signatureBuffer, expectedBuffer)
-  );
+    return reply.status(200).send({ status: "accepted" });
+  });
 };

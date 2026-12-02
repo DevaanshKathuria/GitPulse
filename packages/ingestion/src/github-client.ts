@@ -1,10 +1,15 @@
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import { createGunzip } from "node:zlib";
+import { sleep } from "@gitpulse/shared";
 import { Octokit } from "@octokit/rest";
-import { gunzipSync } from "node:zlib";
+import tarStream from "tar-stream";
 
 const RATE_LIMIT_FLOOR = 1;
 const MAX_RETRIES = 3;
 const MAX_COMMITS_WITH_FILE_HISTORY = 100;
 const COMMIT_DETAIL_CONCURRENCY = 8;
+const DEFAULT_MAX_FILE_BYTES = 500 * 1024;
 
 export interface GitHubRepoMetadata {
   id: number;
@@ -42,12 +47,6 @@ export interface GitHubIssue {
   updatedAt: Date | null;
 }
 
-export interface GitHubTreeFile {
-  path: string;
-  size: number | null;
-  sha: string | null;
-}
-
 export interface GitHubArchiveFile {
   path: string;
   size: number;
@@ -73,10 +72,6 @@ interface RequestLikeError {
   };
 }
 
-const sleep = async (milliseconds: number): Promise<void> => {
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
-};
-
 const isRequestLikeError = (error: unknown): error is RequestLikeError => {
   return (
     typeof error === "object" &&
@@ -91,9 +86,70 @@ const parseHeaderInt = (value: string | number | undefined): number | null => {
     return null;
   }
 
-  const parsed =
-    typeof value === "number" ? value : Number.parseInt(value, 10);
+  const parsed = typeof value === "number" ? value : Number.parseInt(value, 10);
   return Number.isNaN(parsed) ? null : parsed;
+};
+
+const stripArchiveRoot = (archivePath: string): string => {
+  return archivePath.split("/").slice(1).join("/");
+};
+
+export const extractTarStream = async (
+  input: Readable,
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES
+): Promise<GitHubArchiveFile[]> => {
+  const files: GitHubArchiveFile[] = [];
+  const extract = tarStream.extract();
+
+  await new Promise<void>((resolve, reject) => {
+    extract.on("entry", (header, stream, next) => {
+      const entryPath = stripArchiveRoot(header.name);
+      const isRegularFile = header.type === "file" || header.type === undefined;
+      const declaredSize = header.size ?? 0;
+
+      if (!isRegularFile || entryPath.length === 0 || declaredSize > maxFileBytes) {
+        stream.resume();
+        stream.on("end", next);
+        stream.on("error", reject);
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let oversized = false;
+
+      stream.on("data", (rawChunk: unknown) => {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(String(rawChunk));
+        totalBytes += chunk.length;
+        if (totalBytes > maxFileBytes) {
+          oversized = true;
+          chunks.length = 0;
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      stream.on("end", () => {
+        if (!oversized) {
+          files.push({
+            path: entryPath,
+            size: totalBytes,
+            content: Buffer.concat(chunks, totalBytes)
+          });
+        }
+        next();
+      });
+
+      stream.on("error", reject);
+    });
+
+    extract.on("finish", resolve);
+    extract.on("error", reject);
+    input.on("error", reject);
+    input.pipe(extract);
+  });
+
+  return files;
 };
 
 export class GitHubClient {
@@ -103,9 +159,7 @@ export class GitHubClient {
   public constructor(token: string | undefined) {
     const normalizedToken = token?.trim();
     this.token =
-      normalizedToken === undefined || normalizedToken.length === 0
-        ? undefined
-        : normalizedToken;
+      normalizedToken === undefined || normalizedToken.length === 0 ? undefined : normalizedToken;
     this.octokit = new Octokit({
       auth: this.token
     });
@@ -115,13 +169,8 @@ export class GitHubClient {
     });
   }
 
-  public async getRepo(
-    owner: string,
-    name: string
-  ): Promise<GitHubRepoMetadata> {
-    const response = await this.withRetry(() =>
-      this.octokit.rest.repos.get({ owner, repo: name })
-    );
+  public async getRepo(owner: string, name: string): Promise<GitHubRepoMetadata> {
+    const response = await this.withRetry(() => this.octokit.rest.repos.get({ owner, repo: name }));
 
     return {
       id: response.data.id,
@@ -133,11 +182,7 @@ export class GitHubClient {
     };
   }
 
-  public async getCommits(
-    owner: string,
-    name: string,
-    since?: Date
-  ): Promise<GitHubCommit[]> {
+  public async getCommits(owner: string, name: string, since?: Date): Promise<GitHubCommit[]> {
     const response = await this.withRetry(() =>
       this.octokit.rest.repos.listCommits({
         owner,
@@ -148,11 +193,7 @@ export class GitHubClient {
     );
     const commits: GitHubCommit[] = [];
 
-    for (
-      let start = 0;
-      start < response.data.length;
-      start += COMMIT_DETAIL_CONCURRENCY
-    ) {
+    for (let start = 0; start < response.data.length; start += COMMIT_DETAIL_CONCURRENCY) {
       const batch = response.data.slice(start, start + COMMIT_DETAIL_CONCURRENCY);
       const details = await Promise.all(
         batch.map((commit) =>
@@ -170,17 +211,11 @@ export class GitHubClient {
         ...details.map((detail) => ({
           sha: detail.data.sha,
           message: detail.data.commit.message,
-          author:
-            detail.data.author?.login ??
-            detail.data.commit.author?.name ??
-            "unknown",
+          author: detail.data.author?.login ?? detail.data.commit.author?.name ?? "unknown",
           timestamp: new Date(
-            detail.data.commit.author?.date ??
-              detail.data.commit.committer?.date ??
-              Date.now()
+            detail.data.commit.author?.date ?? detail.data.commit.committer?.date ?? Date.now()
           ),
-          filesChanged:
-            detail.data.files?.map((file) => file.filename) ?? []
+          filesChanged: detail.data.files?.map((file) => file.filename) ?? []
         }))
       );
     }
@@ -215,10 +250,7 @@ export class GitHubClient {
           mergedAt: pullRequest.merged_at,
           updatedAt: pullRequest.updated_at
         },
-        updatedAt:
-          pullRequest.updated_at === null
-            ? null
-            : new Date(pullRequest.updated_at)
+        updatedAt: pullRequest.updated_at === null ? null : new Date(pullRequest.updated_at)
       }))
     );
   }
@@ -240,63 +272,17 @@ export class GitHubClient {
         title: issue.title,
         body: issue.body ?? null,
         labels: issue.labels.map((label) =>
-          typeof label === "string" ? label : label.name ?? ""
+          typeof label === "string" ? label : (label.name ?? "")
         ),
         updatedAt: issue.updated_at === null ? null : new Date(issue.updated_at)
       }));
   }
 
-  public async getFileTree(
-    owner: string,
-    name: string,
-    branch: string
-  ): Promise<GitHubTreeFile[]> {
-    const response = await this.withRetry(() =>
-      this.octokit.rest.git.getTree({
-        owner,
-        repo: name,
-        tree_sha: branch,
-        recursive: "1"
-      })
-    );
-
-    return response.data.tree
-      .filter((entry) => entry.type === "blob" && entry.path !== undefined)
-      .map((entry) => ({
-        path: entry.path ?? "",
-        size: entry.size ?? null,
-        sha: entry.sha ?? null
-      }));
-  }
-
-  public async getFileContent(
-    owner: string,
-    name: string,
-    path: string
-  ): Promise<string> {
-    const response = await this.withRetry(() =>
-      this.octokit.rest.repos.getContent({
-        owner,
-        repo: name,
-        path
-      })
-    );
-
-    if (Array.isArray(response.data) || response.data.type !== "file") {
-      return "";
-    }
-
-    if (response.data.encoding !== "base64") {
-      return response.data.content;
-    }
-
-    return Buffer.from(response.data.content, "base64").toString("utf8");
-  }
-
   public async downloadRepositoryArchive(
     owner: string,
     name: string,
-    branch: string
+    branch: string,
+    maxFileBytes = DEFAULT_MAX_FILE_BYTES
   ): Promise<GitHubArchiveFile[]> {
     const response = await fetch(
       `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/tarball/${encodeURIComponent(branch)}`,
@@ -306,33 +292,25 @@ export class GitHubClient {
           accept: "application/vnd.github+json",
           "user-agent": "gitpulse",
           "x-github-api-version": "2022-11-28",
-          ...(this.token === undefined
-            ? {}
-            : { authorization: `Bearer ${this.token}` })
+          ...(this.token === undefined ? {} : { authorization: `Bearer ${this.token}` })
         }
       }
     );
 
-    if (!response.ok) {
-      throw new Error(
-        `GitHub archive download failed with status ${response.status}`
-      );
+    if (!response.ok || response.body === null) {
+      throw new Error(`GitHub archive download failed with status ${response.status}`);
     }
 
-    const archive = Buffer.from(await response.arrayBuffer());
-    const tar =
-      archive[0] === 0x1f && archive[1] === 0x8b
-        ? gunzipSync(archive)
-        : archive;
+    const webStream = response.body as unknown as NodeWebReadableStream<Uint8Array>;
+    const bodyStream = Readable.fromWeb(webStream);
+    const gunzip = createGunzip();
+    bodyStream.on("error", (err) => gunzip.destroy(err));
+    bodyStream.pipe(gunzip);
 
-    return parseTarFiles(tar);
+    return extractTarStream(gunzip, maxFileBytes);
   }
 
-  public async getContributors(
-    owner: string,
-    name: string
-  ): Promise<GitHubContributorStats[]> {
-    // This computed endpoint is not paginated.
+  public async getContributors(owner: string, name: string): Promise<GitHubContributorStats[]> {
     const response = await this.withRetry(() =>
       this.octokit.rest.repos.getContributorsStats({
         owner,
@@ -347,14 +325,8 @@ export class GitHubClient {
       return {
         login: contributor.author?.login ?? "unknown",
         commitCount: contributor.total,
-        linesAdded: weeks.reduce(
-          (total, week) => total + (week.a ?? 0),
-          0
-        ),
-        linesRemoved: weeks.reduce(
-          (total, week) => total + (week.d ?? 0),
-          0
-        )
+        linesAdded: weeks.reduce((total, week) => total + (week.a ?? 0), 0),
+        linesRemoved: weeks.reduce((total, week) => total + (week.d ?? 0), 0)
       };
     });
   }
@@ -405,9 +377,7 @@ export class GitHubClient {
     return error.status === 429 || error.status >= 500;
   }
 
-  private async pauseIfRateLimitIsLow(
-    headers: GitHubResponseHeaders | undefined
-  ): Promise<void> {
+  private async pauseIfRateLimitIsLow(headers: GitHubResponseHeaders | undefined): Promise<void> {
     const remaining = parseHeaderInt(headers?.["x-ratelimit-remaining"]);
 
     if (remaining === null || remaining >= RATE_LIMIT_FLOOR) {
@@ -436,10 +406,6 @@ const tarSize = (buffer: Buffer, offset: number): number => {
   const value = tarString(buffer, offset + 124, 12);
   const parsed = Number.parseInt(value, 8);
   return Number.isFinite(parsed) ? parsed : 0;
-};
-
-const stripArchiveRoot = (archivePath: string): string => {
-  return archivePath.split("/").slice(1).join("/");
 };
 
 export const parseTarFiles = (tar: Buffer): GitHubArchiveFile[] => {

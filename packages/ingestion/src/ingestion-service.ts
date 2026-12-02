@@ -1,118 +1,38 @@
 import { prisma } from "@gitpulse/db";
 import {
   getContributorAnalysisQueue,
-  getFileParsingQueue
+  getFileParsingQueue,
+  getPrAnalysisQueue
 } from "@gitpulse/queue";
-import { redisConnection } from "@gitpulse/queue";
-import { Redis } from "ioredis";
-import pino from "pino";
-import { Counter, Histogram, register } from "prom-client";
+import {
+  CacheKeys,
+  cache,
+  createLogger,
+  detectLanguage,
+  errorMessage,
+  isObject,
+  observeIngestion,
+  parseGitHubUrl
+} from "@gitpulse/shared";
 import { GitHubClient, type GitHubIssue, type GitHubPullRequest } from "./github-client.js";
 
-const logger = pino({ name: "gitpulse-ingestion" });
-const ingestionJobsTotal =
-  (register.getSingleMetric("gitpulse_ingestion_jobs_total") as
-    | Counter<string>
-    | undefined) ??
-  new Counter({
-    name: "gitpulse_ingestion_jobs_total",
-    help: "Total ingestion jobs",
-    labelNames: ["status"]
-  });
-const ingestionDurationSeconds =
-  (register.getSingleMetric("gitpulse_ingestion_duration_seconds") as
-    | Histogram<string>
-    | undefined) ??
-  new Histogram({
-    name: "gitpulse_ingestion_duration_seconds",
-    help: "Ingestion duration",
-    buckets: [1, 5, 10, 30, 60, 120, 300]
-  });
-let redis: Redis | null = null;
-
-const getRedis = (): Redis => {
-  redis ??= new Redis({
-    ...redisConnection,
-    enableOfflineQueue: true,
-    lazyConnect: false,
-    maxRetriesPerRequest: 1,
-    retryStrategy: () => null
-  });
-
-  redis.on("error", (error) => {
-    logger.warn(
-      { error: error.message || error.name || "connection failed" },
-      "redis cache unavailable"
-    );
-  });
-
-  return redis;
-};
-
-const observeIngestion = (status: string, durationMs: number): void => {
-  try {
-    ingestionJobsTotal.inc({ status });
-    ingestionDurationSeconds.observe(durationMs / 1000);
-  } catch {
-    return;
-  }
-};
-
-const invalidateCachePattern = async (pattern: string): Promise<void> => {
-  const keys: string[] = [];
-
-  try {
-    const client = getRedis();
-    const stream = client.scanStream({ match: pattern, count: 100 });
-
-    for await (const chunk of stream) {
-      if (Array.isArray(chunk)) {
-        keys.push(...chunk.filter((key): key is string => typeof key === "string"));
-      }
-    }
-
-    if (keys.length > 0) {
-      await client.del(...keys, ...keys.map((key) => `${key}:stale`));
-    }
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Unknown Redis error";
-    logger.warn({ pattern, error: message }, "failed to invalidate cache pattern");
-  }
-};
+const logger = createLogger("gitpulse-ingestion");
 const MAX_FILE_BYTES = 500 * 1024;
 
-interface ParsedGitHubUrl {
-  owner: string;
-  name: string;
-}
-
-const parseGitHubUrl = (githubUrl: string): ParsedGitHubUrl => {
-  const url = new URL(githubUrl);
-
-  if (url.hostname !== "github.com") {
-    throw new Error("Repository URL must be on github.com");
-  }
-
-  const [owner, rawName] = url.pathname.split("/").filter(Boolean);
-  const name = rawName?.replace(/\.git$/, "");
-
-  if (owner === undefined || name === undefined) {
-    throw new Error("Repository URL must include owner and name");
-  }
-
-  return { owner, name };
-};
-
-const shouldSkipPath = (path: string): boolean => {
+const shouldSkipPath = (filePath: string): boolean => {
   return (
-    path.startsWith("node_modules/") ||
-    path.startsWith(".git/") ||
-    path.startsWith("dist/") ||
-    path.startsWith("build/") ||
-    path.endsWith(".min.js") ||
-    path.endsWith(".lock") ||
-    path.endsWith("package-lock.json") ||
-    path.endsWith("pnpm-lock.yaml")
+    filePath.startsWith("node_modules/") ||
+    filePath.includes("/node_modules/") ||
+    filePath.startsWith(".git/") ||
+    filePath.startsWith("dist/") ||
+    filePath.includes("/dist/") ||
+    filePath.startsWith("build/") ||
+    filePath.startsWith(".next/") ||
+    filePath.includes("/.next/") ||
+    filePath.endsWith(".min.js") ||
+    filePath.endsWith(".lock") ||
+    filePath.endsWith("package-lock.json") ||
+    filePath.endsWith("pnpm-lock.yaml")
   );
 };
 
@@ -120,59 +40,21 @@ const isBinary = (content: Buffer): boolean => {
   return content.subarray(0, 8_000).includes(0);
 };
 
-const detectLanguage = (path: string): string => {
-  const extension = path.split(".").pop()?.toLowerCase();
-
-  switch (extension) {
-    case "ts":
-    case "tsx":
-      return "typescript";
-    case "js":
-    case "jsx":
-      return "javascript";
-    case "py":
-      return "python";
-    case "go":
-      return "go";
-    case "rs":
-      return "rust";
-    case "java":
-      return "java";
-    case "cs":
-      return "csharp";
-    case "rb":
-      return "ruby";
-    case "php":
-      return "php";
-    default:
-      return "unknown";
-  }
-};
-
-const isUpdatedSince = (
-  item: { updatedAt: Date | null },
-  since: Date | undefined
-): boolean => {
+const isUpdatedSince = (item: { updatedAt: Date | null }, since: Date | undefined): boolean => {
   return since === undefined || item.updatedAt === null || item.updatedAt >= since;
 };
 
-const errorMessage = (error: unknown): string => {
-  return error instanceof Error ? error.message : "Unknown ingestion error";
-};
-
-const jsonRecord = (value: unknown): Record<string, unknown> => {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
-};
+export type DeletedFilesCleanup = (fileIds: string[]) => Promise<void>;
 
 export class IngestionService {
   private readonly githubClient: GitHubClient;
   private readonly hasGitHubToken: boolean;
+  private readonly onDeleteFiles?: DeletedFilesCleanup;
 
-  public constructor(githubToken = process.env.GITHUB_TOKEN) {
+  public constructor(githubToken = process.env.GITHUB_TOKEN, onDeleteFiles?: DeletedFilesCleanup) {
     this.githubClient = new GitHubClient(githubToken);
     this.hasGitHubToken = (githubToken?.trim().length ?? 0) > 0;
+    this.onDeleteFiles = onDeleteFiles;
   }
 
   public async ingestRepo(
@@ -183,6 +65,18 @@ export class IngestionService {
   ): Promise<void> {
     let ingestionJobId: string | null = null;
     const startedAt = Date.now();
+
+    const runStep = async <T>(
+      step: string,
+      progress: number,
+      fn: () => Promise<T>,
+      countOf: (value: T) => number
+    ): Promise<T> => {
+      const value = await fn();
+      logger.info({ repoId, step, itemCount: countOf(value) }, "ingestion step complete");
+      await updateProgress?.(progress);
+      return value;
+    };
 
     try {
       const { owner, name } = parseGitHubUrl(githubUrl);
@@ -221,53 +115,58 @@ export class IngestionService {
         where: { id: repoId }
       });
       const since =
-        isIncremental && repository.lastSyncedAt !== null
-          ? repository.lastSyncedAt
-          : undefined;
+        isIncremental && repository.lastSyncedAt !== null ? repository.lastSyncedAt : undefined;
 
-      const repoMetadata = await this.githubClient.getRepo(owner, name);
-      logger.info({ repoId, step: "repo_metadata", itemCount: 1 }, "ingestion step complete");
-      await updateProgress?.(20);
-      const commitCount = this.hasGitHubToken
-        ? await this.upsertCommits(repoId, owner, name, since)
-        : 0;
-      logger.info(
-        { repoId, step: "commits", itemCount: commitCount },
-        "ingestion step complete"
+      const repoMetadata = await runStep(
+        "repo_metadata",
+        20,
+        () => this.githubClient.getRepo(owner, name),
+        () => 1
       );
-      await updateProgress?.(35);
-      const pullRequestCount = this.hasGitHubToken
-        ? await this.upsertPullRequests(repoId, owner, name, since)
-        : 0;
-      logger.info(
-        { repoId, step: "pull_requests", itemCount: pullRequestCount },
-        "ingestion step complete"
+
+      await runStep(
+        "commits",
+        35,
+        () =>
+          this.hasGitHubToken ? this.upsertCommits(repoId, owner, name, since) : Promise.resolve(0),
+        (count) => count
       );
-      await updateProgress?.(50);
-      const issueCount = this.hasGitHubToken
-        ? await this.upsertIssues(repoId, owner, name, since)
-        : 0;
-      logger.info(
-        { repoId, step: "issues", itemCount: issueCount },
-        "ingestion step complete"
+
+      await runStep(
+        "pull_requests",
+        50,
+        () =>
+          this.hasGitHubToken
+            ? this.upsertPullRequests(repoId, owner, name, since)
+            : Promise.resolve(0),
+        (count) => count
       );
-      await updateProgress?.(65);
-      const contributorCount = this.hasGitHubToken
-        ? await this.upsertContributors(repoId, owner, name)
-        : 0;
-      logger.info(
-        { repoId, step: "contributors", itemCount: contributorCount },
-        "ingestion step complete"
+
+      await runStep(
+        "issues",
+        65,
+        () =>
+          this.hasGitHubToken ? this.upsertIssues(repoId, owner, name, since) : Promise.resolve(0),
+        (count) => count
       );
-      await updateProgress?.(80);
-      const fileCount = await this.upsertFiles(repoId, owner, name, repoMetadata.defaultBranch);
-      logger.info(
-        { repoId, step: "files", itemCount: fileCount },
-        "ingestion step complete"
+
+      await runStep(
+        "contributors",
+        80,
+        () =>
+          this.hasGitHubToken ? this.upsertContributors(repoId, owner, name) : Promise.resolve(0),
+        (count) => count
       );
-      await updateProgress?.(90);
+
+      const fileCount = await runStep(
+        "files",
+        90,
+        () => this.upsertFiles(repoId, owner, name, repoMetadata.defaultBranch),
+        (count) => count
+      );
 
       const fetchedAt = new Date();
+      const baseMetadata = isObject(repository.metadata) ? repository.metadata : {};
 
       await prisma.repository.update({
         where: { id: repoId },
@@ -275,7 +174,7 @@ export class IngestionService {
           status: fileCount === 0 ? "ready" : "indexing",
           lastSyncedAt: fetchedAt,
           metadata: {
-            ...jsonRecord(repository.metadata),
+            ...baseMetadata,
             githubId: repoMetadata.id,
             fullName: repoMetadata.fullName,
             defaultBranch: repoMetadata.defaultBranch,
@@ -301,13 +200,19 @@ export class IngestionService {
       });
 
       await Promise.all([
-        invalidateCachePattern(`gitpulse:arch:${repoId}`),
-        invalidateCachePattern(`gitpulse:contrib:${repoId}`),
-        invalidateCachePattern(`gitpulse:busf:${repoId}`),
-        invalidateCachePattern(`gitpulse:stats:${repoId}`),
-        invalidateCachePattern("gitpulse:search:*")
+        cache.invalidate(CacheKeys.architecture(repoId)),
+        cache.invalidate(CacheKeys.contributors(repoId)),
+        cache.invalidate(CacheKeys.busFactor(repoId)),
+        cache.invalidate(CacheKeys.repoStats(repoId)),
+        cache.invalidatePattern("gitpulse:search:*")
       ]);
-      await getContributorAnalysisQueue().add("analyze-contributors", { repoId });
+
+      await getContributorAnalysisQueue().add(
+        "analyze-contributors",
+        { repoId },
+        { jobId: `contrib-${repoId}` }
+      );
+
       observeIngestion("completed", Date.now() - startedAt);
       logger.info(
         {
@@ -319,7 +224,7 @@ export class IngestionService {
         "repository fetched; indexing queued"
       );
     } catch (error: unknown) {
-      const message = errorMessage(error);
+      const message = errorMessage(error, "Unknown ingestion error");
       logger.error({ repoId, githubUrl, error: message }, "ingestion failed");
 
       await prisma.repository.update({
@@ -352,12 +257,7 @@ export class IngestionService {
 
     for (const commit of commits) {
       await prisma.commit.upsert({
-        where: {
-          repoId_sha: {
-            repoId,
-            sha: commit.sha
-          }
-        },
+        where: { repoId_sha: { repoId, sha: commit.sha } },
         create: {
           repoId,
           sha: commit.sha,
@@ -384,22 +284,19 @@ export class IngestionService {
     name: string,
     since?: Date
   ): Promise<number> {
-    const pullRequests = (await this.githubClient.getPullRequests(
-      owner,
-      name,
-      "all"
-    )).filter((pullRequest: GitHubPullRequest) =>
-      isUpdatedSince(pullRequest, since)
+    const pullRequests = (await this.githubClient.getPullRequests(owner, name, "all")).filter(
+      (pullRequest: GitHubPullRequest) => isUpdatedSince(pullRequest, since)
     );
 
+    const prJobs: Array<{
+      name: string;
+      data: { repoId: string; prId: string; prNumber: number };
+      opts: { jobId: string };
+    }> = [];
+
     for (const pullRequest of pullRequests) {
-      await prisma.pullRequest.upsert({
-        where: {
-          repoId_number: {
-            repoId,
-            number: pullRequest.number
-          }
-        },
+      const record = await prisma.pullRequest.upsert({
+        where: { repoId_number: { repoId, number: pullRequest.number } },
         create: {
           repoId,
           number: pullRequest.number,
@@ -419,6 +316,18 @@ export class IngestionService {
           metadata: pullRequest.metadata
         }
       });
+
+      if (record.summary === null || record.riskScore === null) {
+        prJobs.push({
+          name: "analyze-pr",
+          data: { repoId, prId: record.id, prNumber: record.number },
+          opts: { jobId: `pr-${repoId}-${record.number}` }
+        });
+      }
+    }
+
+    if (prJobs.length > 0) {
+      await getPrAnalysisQueue().addBulk(prJobs);
     }
 
     return pullRequests.length;
@@ -430,18 +339,13 @@ export class IngestionService {
     name: string,
     since?: Date
   ): Promise<number> {
-    const issues = (await this.githubClient.getIssues(owner, name)).filter(
-      (issue: GitHubIssue) => isUpdatedSince(issue, since)
+    const issues = (await this.githubClient.getIssues(owner, name)).filter((issue: GitHubIssue) =>
+      isUpdatedSince(issue, since)
     );
 
     for (const issue of issues) {
       await prisma.issue.upsert({
-        where: {
-          repoId_number: {
-            repoId,
-            number: issue.number
-          }
-        },
+        where: { repoId_number: { repoId, number: issue.number } },
         create: {
           repoId,
           number: issue.number,
@@ -460,21 +364,12 @@ export class IngestionService {
     return issues.length;
   }
 
-  private async upsertContributors(
-    repoId: string,
-    owner: string,
-    name: string
-  ): Promise<number> {
+  private async upsertContributors(repoId: string, owner: string, name: string): Promise<number> {
     const contributors = await this.githubClient.getContributors(owner, name);
 
     for (const contributor of contributors) {
       await prisma.contributor.upsert({
-        where: {
-          repoId_login: {
-            repoId,
-            login: contributor.login
-          }
-        },
+        where: { repoId_login: { repoId, login: contributor.login } },
         create: {
           repoId,
           login: contributor.login,
@@ -502,8 +397,39 @@ export class IngestionService {
     const archiveFiles = await this.githubClient.downloadRepositoryArchive(
       owner,
       name,
-      branch
+      branch,
+      MAX_FILE_BYTES
     );
+
+    const validFiles = archiveFiles.filter(
+      (file) => !shouldSkipPath(file.path) && file.size <= MAX_FILE_BYTES && !isBinary(file.content)
+    );
+    const seenPaths = validFiles.map((file) => file.path);
+
+    const staleFiles = await prisma.codeFile.findMany({
+      where: {
+        repoId,
+        ...(seenPaths.length > 0 ? { path: { notIn: seenPaths } } : {})
+      },
+      select: { id: true, path: true }
+    });
+
+    if (staleFiles.length > 0) {
+      const staleIds = staleFiles.map((file) => file.id);
+      const stalePaths = staleFiles.map((file) => file.path);
+
+      await this.onDeleteFiles?.(staleIds);
+      await prisma.$transaction([
+        prisma.codeFile.deleteMany({ where: { id: { in: staleIds } } }),
+        prisma.dependencyEdge.deleteMany({
+          where: {
+            repoId,
+            OR: [{ fromFile: { in: stalePaths } }, { toFile: { in: stalePaths } }]
+          }
+        })
+      ]);
+    }
+
     const parseJobs: Array<{
       name: string;
       data: {
@@ -514,36 +440,26 @@ export class IngestionService {
       };
     }> = [];
 
-    for (const file of archiveFiles) {
-      if (
-        shouldSkipPath(file.path) ||
-        file.size > MAX_FILE_BYTES ||
-        isBinary(file.content)
-      ) {
-        continue;
-      }
-
+    for (const file of validFiles) {
       const content = file.content.toString("utf8");
       const language = detectLanguage(file.path);
       const codeFile = await prisma.codeFile.upsert({
-        where: {
-          repoId_path: {
-            repoId,
-            path: file.path
-          }
-        },
+        where: { repoId_path: { repoId, path: file.path } },
         create: {
           repoId,
           path: file.path,
           language,
           content,
-          lastModified: new Date()
+          lastModified: new Date(),
+          indexStatus: "pending"
         },
         update: {
           language,
           content,
           lastModified: new Date(),
-          indexedAt: null
+          indexedAt: null,
+          indexStatus: "pending",
+          indexError: null
         }
       });
 
@@ -559,7 +475,6 @@ export class IngestionService {
     }
 
     if (parseJobs.length > 0) {
-      // Avoid reporting the repository as ready before discovery finishes.
       await getFileParsingQueue().addBulk(parseJobs);
     }
 
