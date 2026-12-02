@@ -1,26 +1,21 @@
-import { config } from "dotenv";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { config } from "dotenv";
 import type { EvalReport } from "./evaluator.js";
 import { goldenDataset, goldenDatasetMetadata } from "./golden-dataset.js";
 
 type Strategy = "vector" | "bm25" | "hybrid";
-type PrismaClient = (typeof import("@gitpulse/db"))["prisma"];
-type EvaluatorConstructor = (typeof import("./evaluator.js"))["RetrievalEvaluator"];
+type PrismaClient = typeof import("@gitpulse/db")["prisma"];
+type EvaluatorConstructor = typeof import("./evaluator.js")["RetrievalEvaluator"];
 
 const allStrategies: Strategy[] = ["bm25", "vector", "hybrid"];
-const workspaceRoot = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../.."
-);
+const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 config({ path: path.join(workspaceRoot, ".env") });
 
 const argumentValue = (name: string): string | undefined => {
   const equalsPrefix = `--${name}=`;
-  const equalsArgument = process.argv.find((argument) =>
-    argument.startsWith(equalsPrefix)
-  );
+  const equalsArgument = process.argv.find((argument) => argument.startsWith(equalsPrefix));
   if (equalsArgument !== undefined) {
     return equalsArgument.slice(equalsPrefix.length);
   }
@@ -39,9 +34,7 @@ const parseStrategies = (): Strategy[] => {
   }
 
   const requested = value.split(",").map((item) => item.trim());
-  const invalid = requested.filter(
-    (item) => !allStrategies.includes(item as Strategy)
-  );
+  const invalid = requested.filter((item) => !allStrategies.includes(item as Strategy));
   if (invalid.length > 0 || requested.length === 0) {
     throw new Error("--strategies must contain bm25, vector, or hybrid");
   }
@@ -56,9 +49,7 @@ const formatMs = (value: number): string => `${Math.round(value)}ms`;
 const strategyName = (strategy: string): string => {
   if (strategy === "bm25") return "BM25";
   if (strategy === "vector") return "Vector";
-  return process.env.HUGGINGFACE_API_KEY?.trim()
-    ? "Hybrid + reranking"
-    : "Hybrid (RRF)";
+  return process.env.HUGGINGFACE_API_KEY?.trim() ? "Hybrid + reranking" : "Hybrid (RRF)";
 };
 
 const table = (reports: EvalReport[]): string =>
@@ -92,9 +83,7 @@ const executeEvaluation = async (
 ): Promise<void> => {
   const repoId = argumentValue("repoId") ?? positionalRepoId();
   if (repoId === undefined || repoId.length === 0) {
-    throw new Error(
-      "Usage: pnpm eval -- --repoId <repo-id> [--strategies bm25,vector,hybrid]"
-    );
+    throw new Error("Usage: pnpm eval -- --repoId <repo-id> [--strategies bm25,vector,hybrid]");
   }
 
   const repository = await prisma.repository.findUnique({
@@ -119,10 +108,13 @@ const executeEvaluation = async (
   if (
     strategies.some((strategy) => strategy !== "bm25") &&
     !process.env.EMBEDDING_API_KEY?.trim() &&
-    !process.env.OPENAI_API_KEY?.trim()
+    !process.env.GEMINI_API_KEY?.trim() &&
+    !process.env.OPENAI_API_KEY?.trim() &&
+    !process.env.OLLAMA_BASE_URL?.trim() &&
+    !process.env.EMBEDDING_BASE_URL?.trim()
   ) {
     throw new Error(
-      "EMBEDDING_API_KEY or OPENAI_API_KEY is required to evaluate vector or hybrid retrieval; use --strategies bm25 for a keyless run"
+      "EMBEDDING_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or OLLAMA_BASE_URL is required to evaluate vector or hybrid retrieval; use --strategies bm25 for a keyless run"
     );
   }
 
@@ -190,9 +182,8 @@ const run = async (): Promise<void> => {
   }
 };
 
-run()
-  .catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "Evaluation failed";
-    process.stderr.write(`${message}\n`);
-    process.exitCode = 1;
-  });
+run().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : "Evaluation failed";
+  process.stderr.write(`${message}\n`);
+  process.exitCode = 1;
+});

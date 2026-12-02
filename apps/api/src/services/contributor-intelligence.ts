@@ -1,4 +1,7 @@
-import { prisma, Prisma } from "@gitpulse/db";
+import { type Prisma, prisma } from "@gitpulse/db";
+import { isObject, toJsonSafe } from "@gitpulse/shared";
+
+const OWNERSHIP_COMMIT_LIMIT = 100;
 
 export interface BusFactorResult {
   overall: number;
@@ -20,17 +23,7 @@ interface FileChangeEntry {
   path: string;
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> => {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-};
-
-const toInputJson = (value: unknown): Prisma.InputJsonValue => {
-  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
-};
-
-const extractChangedFilePaths = (
-  filesChanged: Prisma.JsonValue | null
-): string[] => {
+const extractChangedFilePaths = (filesChanged: Prisma.JsonValue | null): string[] => {
   if (!Array.isArray(filesChanged)) {
     return [];
   }
@@ -51,7 +44,7 @@ const extractChangedFilePaths = (
 
       return null;
     })
-    .filter((path): path is string => path !== null);
+    .filter((filePath): filePath is string => filePath !== null);
 };
 
 const topLevelDirectory = (filePath: string): string => {
@@ -63,9 +56,7 @@ const isoWeek = (date: Date): string => {
   const dayNumber = target.getUTCDay() || 7;
   target.setUTCDate(target.getUTCDate() + 4 - dayNumber);
   const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
-  const weekNumber = Math.ceil(
-    ((target.getTime() - yearStart.getTime()) / 86400000 + 1) / 7
-  );
+  const weekNumber = Math.ceil(((target.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
 
   return `${target.getUTCFullYear()}-W${String(weekNumber).padStart(2, "0")}`;
 };
@@ -87,6 +78,8 @@ export class ContributorIntelligenceService {
   public async buildOwnershipMap(repoId: string): Promise<Map<string, string>> {
     const commits = await prisma.commit.findMany({
       where: { repoId },
+      orderBy: { timestamp: "desc" },
+      take: OWNERSHIP_COMMIT_LIMIT,
       select: {
         author: true,
         filesChanged: true
@@ -132,9 +125,7 @@ export class ContributorIntelligenceService {
     const byDirectory: BusFactorResult["byDirectory"] = {};
     for (const [directory, files] of directoryFiles.entries()) {
       const owners = directoryOwners.get(directory) ?? new Map<string, number>();
-      const contributionCounts = [...owners.values()].sort(
-        (left, right) => right - left
-      );
+      const contributionCounts = [...owners.values()].sort((left, right) => right - left);
       let coveredFiles = 0;
       let busFactor = 0;
 
@@ -235,13 +226,14 @@ export class ContributorIntelligenceService {
 
     await prisma.$transaction(
       contributors.map((contributor) => {
+        const loginLower = contributor.login.toLowerCase();
         const ownedFiles = [...ownershipMap.entries()]
-          .filter(([, owner]) => owner === contributor.login)
+          .filter(([, owner]) => owner.toLowerCase() === loginLower)
           .map(([filePath]) => filePath);
 
         return prisma.contributor.update({
           where: { id: contributor.id },
-          data: { ownedFiles: toInputJson(ownedFiles) }
+          data: { ownedFiles: toJsonSafe<Prisma.InputJsonValue>(ownedFiles) }
         });
       })
     );
@@ -255,7 +247,7 @@ export class ContributorIntelligenceService {
     await prisma.repository.update({
       where: { id: repoId },
       data: {
-        metadata: toInputJson({
+        metadata: toJsonSafe<Prisma.InputJsonValue>({
           ...metadata,
           contributorAnalytics: {
             ...busFactor,

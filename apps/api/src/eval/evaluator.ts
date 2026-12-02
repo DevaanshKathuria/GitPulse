@@ -1,4 +1,5 @@
 import { getRedis, hashText, SearchEngine } from "@gitpulse/retrieval";
+import { CacheKeys } from "@gitpulse/shared";
 import { goldenDataset } from "./golden-dataset.js";
 
 export interface EvalReport {
@@ -102,13 +103,10 @@ export class RetrievalEvaluator {
       strategy,
       recallAt5: recallAt(5),
       recallAt10: recallAt(10),
-      mrr:
-        reciprocalRanks.reduce((sum, value) => sum + value, 0) /
-        reciprocalRanks.length,
+      mrr: reciprocalRanks.reduce((sum, value) => sum + value, 0) / reciprocalRanks.length,
       ndcg10: ndcgScores.reduce((sum, value) => sum + value, 0) / ndcgScores.length,
       avgLatencyMs:
-        latencies.reduce((sum, value) => sum + value, 0) /
-        Math.max(latencies.length, 1),
+        latencies.reduce((sum, value) => sum + value, 0) / Math.max(latencies.length, 1),
       p95LatencyMs: percentile(latencies, 95),
       queries: queryResults
     };
@@ -116,7 +114,7 @@ export class RetrievalEvaluator {
 
   private async clearQueryEmbedding(query: string): Promise<void> {
     try {
-      await getRedis().del(`gitpulse:emb:${hashText(query)}`);
+      await getRedis().del(CacheKeys.embedding(hashText(query)));
     } catch {
       // Redis is optional.
     }

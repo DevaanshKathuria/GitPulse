@@ -1,13 +1,19 @@
-import { prisma, Prisma } from "@gitpulse/db";
-import { hashText, SearchEngine, type SearchResult } from "@gitpulse/retrieval";
-import { Router, type Request, type Response } from "express";
+import { type Prisma, prisma } from "@gitpulse/db";
+import { SearchEngine, type SearchResult } from "@gitpulse/retrieval";
+import {
+  CacheKeys,
+  cache,
+  createLogger,
+  hashText,
+  observeSearch,
+  toJsonSafe
+} from "@gitpulse/shared";
+import type { FastifyPluginAsync } from "fastify";
+import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import { cache } from "../lib/cache.js";
-import { CacheKeys } from "../lib/cache-keys.js";
-import { logger } from "../lib/logger.js";
-import { observeSearch } from "../lib/metrics.js";
 
-export const searchRouter = Router();
+const logger = createLogger("gitpulse-api");
+const searchEngine = new SearchEngine();
 
 const searchSchema = z.object({
   query: z.string().min(3),
@@ -62,14 +68,29 @@ const parseCachedSearch = (cached: unknown): CachedSearchPayload | null => {
   return null;
 };
 
-const retrievalResultsJson = (results: SearchResult[]): Prisma.InputJsonValue => {
-  return JSON.parse(JSON.stringify({ items: results })) as unknown as Prisma.InputJsonValue;
+const logRetrieval = async (params: {
+  query: string;
+  repoId: string;
+  results: SearchResult[];
+  latencyMs: number;
+  strategy: string;
+}): Promise<void> => {
+  await prisma.retrievalLog.create({
+    data: {
+      query: params.query,
+      repoId: params.repoId,
+      results: toJsonSafe<Prisma.InputJsonValue>({ items: params.results }),
+      latencyMs: params.latencyMs,
+      strategy: params.strategy
+    }
+  });
 };
 
-searchRouter.post(
-  "/api/v1/search",
-  async (request: Request, response: Response): Promise<void> => {
-    const parsed = searchSchema.parse(request.body);
+export const searchPlugin: FastifyPluginAsync = async (fastify) => {
+  const app = fastify.withTypeProvider<ZodTypeProvider>();
+
+  app.post("/api/v1/search", { schema: { body: searchSchema } }, async (request) => {
+    const parsed = request.body;
     const startedAt = Date.now();
     const queryHash = hashText(
       JSON.stringify({
@@ -86,26 +107,25 @@ searchRouter.post(
     if (cached !== null) {
       const latencyMs = Date.now() - startedAt;
       observeSearch(cached.strategy, latencyMs);
-      await prisma.retrievalLog.create({
-        data: {
-          query: parsed.query,
-          repoId: parsed.repoId,
-          results: retrievalResultsJson(cached.results),
-          latencyMs,
-          strategy: cached.strategy
-        }
+      await logRetrieval({
+        query: parsed.query,
+        repoId: parsed.repoId,
+        results: cached.results,
+        latencyMs,
+        strategy: cached.strategy
       });
-      response.status(200).json({
+
+      return {
         results: cached.results,
         strategy: cached.strategy,
         latencyMs,
         cached: true
-      });
-      return;
+      };
     }
 
-    const results = await new SearchEngine().search(parsed);
+    const results = await searchEngine.search(parsed);
     const latencyMs = Date.now() - startedAt;
+
     logger.info(
       {
         query: hashText(parsed.query),
@@ -116,28 +136,24 @@ searchRouter.post(
       "search request"
     );
 
-    await prisma.retrievalLog.create({
-      data: {
-        query: parsed.query,
-        repoId: parsed.repoId,
-        results: retrievalResultsJson(results),
-        latencyMs,
-        strategy: parsed.strategy
-      }
-    });
-    await cache.set(cacheKey, {
+    await logRetrieval({
+      query: parsed.query,
+      repoId: parsed.repoId,
       results,
+      latencyMs,
       strategy: parsed.strategy
-    }, {
-      ttl: 60 * 60,
-      staleWhileRevalidate: true
     });
+    await cache.set(
+      cacheKey,
+      { results, strategy: parsed.strategy },
+      { ttl: 60 * 60, staleWhileRevalidate: true }
+    );
 
-    response.status(200).json({
+    return {
       results,
       strategy: parsed.strategy,
       latencyMs,
       cached: false
-    });
-  }
-);
+    };
+  });
+};

@@ -1,9 +1,5 @@
-import {
-  prisma,
-  Prisma,
-  type ASTNode,
-  type PullRequest
-} from "@gitpulse/db";
+import { type ASTNode, type Prisma, type PullRequest, prisma } from "@gitpulse/db";
+import { toJsonSafe } from "@gitpulse/shared";
 import OpenAI from "openai";
 
 export interface ChangedDependencies {
@@ -18,30 +14,22 @@ export interface ComplexityEstimate {
   score: number;
 }
 
-const riskFileKeywords = [
-  "auth",
-  "security",
-  "middleware",
-  "database",
-  "migration",
-  "schema"
-];
+export type ASTNodeWithFilePath = ASTNode & {
+  file?: { path: string };
+};
 
-const importSourcePattern =
-  /(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\()\s*['"]([^'"]+)['"]/;
+const geminiOpenAiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/";
+
+const riskFileKeywords = ["auth", "security", "middleware", "database", "migration", "schema"];
+
+const importSourcePattern = /(?:import\s+(?:[^'"]+\s+from\s+)?|require\s*\()\s*['"]([^'"]+)['"]/;
 const removedExportPattern =
-  /^-\s*export\s+(?:async\s+)?(?:function|class|interface|const|let|var|type|enum)\s+([A-Za-z_$][\w$]*)/;
+  /^-\s*export\s+(?:async\s+)?(function|class|interface|const|let|var|type|enum)\s+([A-Za-z_$][\w$]*)/;
 const removedNamedExportPattern = /^-\s*export\s*\{([^}]+)\}/;
-const removedRenamedExportPattern =
-  /^-\s*export\s+(?:async\s+)?(function|class)\s+([A-Za-z_$][\w$]*)/;
-const addedRenamedExportPattern =
-  /^\+\s*export\s+(?:async\s+)?(function|class)\s+([A-Za-z_$][\w$]*)/;
+const addedExportPattern =
+  /^\+\s*export\s+(?:async\s+)?(function|class|interface|const|let|var|type|enum)\s+([A-Za-z_$][\w$]*)/;
 
 const dedupe = (values: string[]): string[] => [...new Set(values)];
-
-const toInputJson = (value: unknown): Prisma.InputJsonValue => {
-  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
-};
 
 export const extractChangedFiles = (diff: string): string[] => {
   return diff
@@ -55,36 +43,107 @@ export const extractChangedFiles = (diff: string): string[] => {
     .filter((filePath): filePath is string => filePath !== null);
 };
 
-export class PRIntelligenceService {
-  private readonly apiKey: string;
-  private readonly baseUrl: string | undefined;
-  private readonly model: string;
+interface LlmConfig {
+  apiKey: string;
+  baseURL: string | undefined;
+  model: string;
+}
 
-  public constructor(
-    apiKey = process.env.LLM_API_KEY ?? process.env.OPENAI_API_KEY ?? ""
-  ) {
-    this.apiKey = apiKey;
-    this.baseUrl = process.env.LLM_BASE_URL?.trim() || undefined;
-    this.model = process.env.LLM_MODEL?.trim() || "gpt-4o";
+const resolveLlmConfig = (overrideApiKey?: string): LlmConfig => {
+  const apiKey =
+    overrideApiKey ??
+    process.env.LLM_API_KEY?.trim() ??
+    process.env.GEMINI_API_KEY?.trim() ??
+    process.env.OPENAI_API_KEY?.trim() ??
+    "";
+
+  const explicitBaseUrl = process.env.LLM_BASE_URL?.trim();
+  const ollamaBaseUrl = process.env.OLLAMA_BASE_URL?.trim();
+  const hasGeminiKey =
+    (process.env.GEMINI_API_KEY?.trim().length ?? 0) > 0 &&
+    (process.env.OPENAI_API_KEY?.trim().length ?? 0) === 0 &&
+    (process.env.LLM_API_KEY?.trim().length ?? 0) === 0;
+
+  let baseURL = explicitBaseUrl;
+  let model = process.env.LLM_MODEL?.trim();
+  let resolvedKey = apiKey;
+
+  if (baseURL === undefined || baseURL.length === 0) {
+    if (
+      hasGeminiKey ||
+      ((process.env.GEMINI_API_KEY?.trim().length ?? 0) > 0 &&
+        resolvedKey === process.env.GEMINI_API_KEY?.trim())
+    ) {
+      baseURL = geminiOpenAiBaseUrl;
+      model ??= "gemini-2.5-flash";
+    } else if (
+      resolvedKey.length === 0 &&
+      ollamaBaseUrl !== undefined &&
+      ollamaBaseUrl.length > 0
+    ) {
+      baseURL = ollamaBaseUrl.endsWith("/v1")
+        ? ollamaBaseUrl
+        : `${ollamaBaseUrl.replace(/\/$/, "")}/v1`;
+      resolvedKey = "ollama";
+      model ??= "qwen2.5-coder:7b";
+    }
+  } else if (resolvedKey.length === 0 && baseURL.includes("11434")) {
+    resolvedKey = "ollama";
+    model ??= "qwen2.5-coder:7b";
   }
 
-  public async summarizePR(pr: PullRequest): Promise<string> {
-    try {
-      if (this.apiKey.length === 0) {
-        return "Summary unavailable.";
-      }
+  return {
+    apiKey: resolvedKey,
+    baseURL: baseURL && baseURL.length > 0 ? baseURL : undefined,
+    model: model && model.length > 0 ? model : "gpt-4o"
+  };
+};
 
-      const openai = new OpenAI({
-        apiKey: this.apiKey,
-        baseURL: this.baseUrl
-      });
-      const completion = await openai.chat.completions.create({
+const fallbackSummary = (
+  pr: PullRequest,
+  complexity: ComplexityEstimate,
+  breakingChanges: string[]
+): string => {
+  const parts = [
+    `Pull request #${pr.number} ("${pr.title}") touches ${complexity.filesChanged} file(s) with +${complexity.linesAdded}/-${complexity.linesRemoved} lines.`,
+    breakingChanges.length > 0
+      ? `Detected ${breakingChanges.length} potential breaking export change(s): ${breakingChanges.slice(0, 3).join("; ")}.`
+      : "No removed or renamed exported symbols were detected in the diff.",
+    "Generated locally via deterministic diff analysis (no external LLM configured)."
+  ];
+  return parts.join(" ");
+};
+
+export class PRIntelligenceService {
+  private readonly model: string;
+  private readonly client: OpenAI | null;
+
+  public constructor(apiKey?: string) {
+    const resolved = resolveLlmConfig(apiKey);
+    this.model = resolved.model;
+    this.client =
+      resolved.apiKey.length > 0
+        ? new OpenAI({ apiKey: resolved.apiKey, baseURL: resolved.baseURL })
+        : null;
+  }
+
+  public async summarizePR(
+    pr: PullRequest,
+    complexity = this.estimateComplexity(pr.diff ?? ""),
+    breakingChanges: string[] = []
+  ): Promise<string> {
+    if (this.client === null) {
+      return fallbackSummary(pr, complexity, breakingChanges);
+    }
+
+    try {
+      const completion = await this.client.chat.completions.create({
         model: this.model,
         messages: [
           {
             role: "system",
             content:
-              "You are a senior software engineer reviewing a pull request. Provide a concise technical summary in exactly 3-5 sentences. Focus on: what changed, why it matters, and any risks."
+              "You are a senior software engineer reviewing a pull request. Provide a concise technical summary in 3-5 sentences. Focus on: what changed, why it matters, and any risks."
           },
           {
             role: "user",
@@ -95,9 +154,11 @@ export class PRIntelligenceService {
         ]
       });
 
-      return completion.choices[0]?.message.content ?? "Summary unavailable.";
+      return (
+        completion.choices[0]?.message.content ?? fallbackSummary(pr, complexity, breakingChanges)
+      );
     } catch {
-      return "Summary unavailable.";
+      return fallbackSummary(pr, complexity, breakingChanges);
     }
   }
 
@@ -154,9 +215,10 @@ export class PRIntelligenceService {
   public async scoreRisk(
     pr: PullRequest,
     changedFiles: string[],
-    complexity: ComplexityEstimate
+    complexity: ComplexityEstimate,
+    precomputedChangedDeps?: ChangedDependencies
   ): Promise<number> {
-    const changedDeps = await this.detectChangedDeps(pr.diff ?? "");
+    const changedDeps = precomputedChangedDeps ?? (await this.detectChangedDeps(pr.diff ?? ""));
     let score = 0;
 
     if (complexity.score > 50) {
@@ -185,15 +247,46 @@ export class PRIntelligenceService {
     return Math.min(score, 100);
   }
 
-  public detectBreakingChanges(diff: string, _astNodes: ASTNode[]): string[] {
+  public detectBreakingChanges(diff: string, astNodes: ASTNodeWithFilePath[]): string[] {
     const breakingChanges: string[] = [];
-    const removedExports: Array<{ type: string; name: string }> = [];
-    const addedExports: Array<{ type: string; name: string }> = [];
+    const astSymbolTypes = new Map<string, string>();
+
+    for (const node of astNodes) {
+      if (
+        node.name !== null &&
+        (node.type === "function" || node.type === "class" || node.type === "interface")
+      ) {
+        const key = node.file?.path ? `${node.file.path}:${node.name}` : node.name;
+        astSymbolTypes.set(key, node.type);
+        if (!astSymbolTypes.has(node.name)) {
+          astSymbolTypes.set(node.name, node.type);
+        }
+      }
+    }
+
+    let currentFile = "";
+    const removedByFile = new Map<string, Array<{ type: string; name: string }>>();
+    const addedByFile = new Map<string, Array<{ type: string; name: string }>>();
 
     for (const line of diff.split("\n")) {
+      if (line.startsWith("diff --git ")) {
+        const parts = line.split(" ");
+        currentFile = parts[3]?.replace(/^b\//, "") ?? "";
+        continue;
+      }
+
       const removedExport = removedExportPattern.exec(line);
-      if (removedExport?.[1] !== undefined) {
-        breakingChanges.push(`Removed exported function: ${removedExport[1]}`);
+      if (removedExport?.[1] !== undefined && removedExport[2] !== undefined) {
+        const kind =
+          astSymbolTypes.get(`${currentFile}:${removedExport[2]}`) ??
+          astSymbolTypes.get(removedExport[2]) ??
+          removedExport[1];
+        const name = removedExport[2];
+        breakingChanges.push(`Removed exported ${kind}: ${name}`);
+        removedByFile.set(currentFile, [
+          ...(removedByFile.get(currentFile) ?? []),
+          { type: kind, name }
+        ]);
       }
 
       const removedNamedExports = removedNamedExportPattern.exec(line)?.[1];
@@ -201,26 +294,37 @@ export class PRIntelligenceService {
         for (const exportName of removedNamedExports.split(",")) {
           const name = exportName.trim().split(/\s+as\s+/)[0];
           if (name !== undefined && name.length > 0) {
-            breakingChanges.push(`Removed exported function: ${name}`);
+            const kind =
+              astSymbolTypes.get(`${currentFile}:${name}`) ?? astSymbolTypes.get(name) ?? "symbol";
+            breakingChanges.push(`Removed exported ${kind}: ${name}`);
           }
         }
       }
 
-      const removedRename = removedRenamedExportPattern.exec(line);
-      if (removedRename?.[1] !== undefined && removedRename[2] !== undefined) {
-        removedExports.push({ type: removedRename[1], name: removedRename[2] });
-      }
-
-      const addedRename = addedRenamedExportPattern.exec(line);
-      if (addedRename?.[1] !== undefined && addedRename[2] !== undefined) {
-        addedExports.push({ type: addedRename[1], name: addedRename[2] });
+      const addedExport = addedExportPattern.exec(line);
+      if (addedExport?.[1] !== undefined && addedExport[2] !== undefined) {
+        const kind =
+          astSymbolTypes.get(`${currentFile}:${addedExport[2]}`) ??
+          astSymbolTypes.get(addedExport[2]) ??
+          addedExport[1];
+        addedByFile.set(currentFile, [
+          ...(addedByFile.get(currentFile) ?? []),
+          { type: kind, name: addedExport[2] }
+        ]);
       }
     }
 
-    for (const removed of removedExports) {
-      const added = addedExports.find((candidate) => candidate.type === removed.type);
-      if (added !== undefined && added.name !== removed.name) {
-        breakingChanges.push(`Renamed: ${removed.name} -> ${added.name}`);
+    for (const [filePath, removed] of removedByFile.entries()) {
+      const added = addedByFile.get(filePath) ?? [];
+      for (const removedItem of removed) {
+        const candidate = added.find(
+          (item) => item.type === removedItem.type && item.name !== removedItem.name
+        );
+        if (candidate !== undefined) {
+          breakingChanges.push(
+            `Renamed ${removedItem.type}: ${removedItem.name} -> ${candidate.name}`
+          );
+        }
       }
     }
 
@@ -238,27 +342,36 @@ export class PRIntelligenceService {
 
     const diff = pr.diff ?? "";
     const changedFiles = extractChangedFiles(diff);
-    const astNodes = await prisma.aSTNode.findMany({
-      where: {
-        file: {
-          repoId: pr.repoId
-        }
-      }
-    });
+    const astNodes =
+      changedFiles.length > 0
+        ? await prisma.aSTNode.findMany({
+            where: {
+              file: {
+                repoId: pr.repoId,
+                path: { in: changedFiles }
+              }
+            },
+            include: {
+              file: {
+                select: { path: true }
+              }
+            }
+          })
+        : [];
     const complexity = this.estimateComplexity(diff);
-    const [summary, changedDeps, breakingChanges] = await Promise.all([
-      this.summarizePR(pr),
-      this.detectChangedDeps(diff),
-      Promise.resolve(this.detectBreakingChanges(diff, astNodes))
+    const changedDeps = await this.detectChangedDeps(diff);
+    const breakingChanges = this.detectBreakingChanges(diff, astNodes);
+    const [summary, risk] = await Promise.all([
+      this.summarizePR(pr, complexity, breakingChanges),
+      this.scoreRisk(pr, changedFiles, complexity, changedDeps)
     ]);
-    const risk = await this.scoreRisk(pr, changedFiles, complexity);
 
     await prisma.pullRequest.update({
       where: { id: pr.id },
       data: {
         summary,
         riskScore: risk,
-        metadata: toInputJson({
+        metadata: toJsonSafe<Prisma.InputJsonValue>({
           complexity,
           changedDeps,
           breakingChanges,
